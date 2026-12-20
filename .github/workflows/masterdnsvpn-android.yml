@@ -433,6 +433,59 @@ jobs:
             'build-tools;36.0.0' \
             'platform-tools'
 
+      - name: Verify Slipstream-to-MasterDnsVPN source migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+
+          # 1. Reject obsolete Slipstream source files if they reappear
+          for obsolete in \
+            app/src/main/java/com/example/slipstream/core/config/SlipstreamModels.kt \
+            app/src/main/java/com/example/slipstream/core/config/Sip003Parser.kt \
+            app/src/main/java/com/example/slipstream/vpn/SlipstreamProcessManager.kt; do
+            if [[ -e "${obsolete}" ]]; then
+              echo "::error::Obsolete Slipstream file still present: ${obsolete}"
+              failed=1
+            fi
+          done
+          for name in SlipstreamModels.kt Sip003Parser.kt SlipstreamProcessManager.kt; do
+            hits="$(find app/src -type f -name "${name}")"
+            if [[ -n "${hits}" ]]; then
+              echo "::error::Obsolete file ${name} found at: ${hits}"
+              failed=1
+            fi
+          done
+
+          # 2. Enforce exactly one authoritative declaration for each shared model/enum
+          for sym in AddressFamily HostPort ResolverSpec LocalVpnConfig ResolverHealth BinaryStatus; do
+            matches="$(grep -rnE "^(enum class|data class|class|object|interface|sealed class|sealed interface) ${sym}\\b" app/src || true)"
+            if [[ -z "${matches}" ]]; then
+              echo "::error::Missing authoritative declaration for ${sym} under app/src"
+              failed=1
+            else
+              count="$(printf '%s\n' "${matches}" | wc -l | tr -d ' ')"
+              if [[ "${count}" -ne 1 ]]; then
+                echo "::error::Duplicate declarations (${count}) found for ${sym}:"
+                printf '%s\n' "${matches}"
+                failed=1
+              fi
+            fi
+          done
+
+          # 3. Reject obsolete Slipstream/SIP003 symbol references in app/src
+          obsolete_refs="$(grep -rnE 'SlipstreamModels|SlipstreamConfigRules|SlipstreamProcessManager|Sip003Parser|Sip003Bundle|Sip003Option|ClientProfile|ResolverMode|CongestionControlOption|localTcpHost|localTcpPort|mtuOverride|formatCliArg' app/src || true)"
+          if [[ -n "${obsolete_refs}" ]]; then
+            echo "::error::Obsolete Slipstream/SIP003 references remain under app/src:"
+            printf '%s\n' "${obsolete_refs}"
+            failed=1
+          fi
+
+          if [[ "${failed}" -ne 0 ]]; then
+            exit 1
+          fi
+          echo "Migration guard passed: no obsolete files, duplicate models, or stale references."
+
       - name: Run Android unit tests and build debug APK
         shell: bash
         run: |
