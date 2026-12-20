@@ -69,7 +69,7 @@ fun CodecLabScreen(
     viewModel: AppStateViewModel,
     modifier: Modifier = Modifier
 ) {
-    val domain = state.clientProfile.domain.trim().trimEnd('.').ifEmpty { "test.com" }
+    val domain = state.masterDnsConfig.domains.firstOrNull().orEmpty().trim().trimEnd('.').ifEmpty { "v.example.com" }
     val queryId = state.codecQueryId.toIntOrNull()?.coerceIn(0, 65535) ?: 0x1234
     val payloadBytes = remember(state.codecInput, state.codecIsHex) {
         if (state.codecIsHex) {
@@ -103,7 +103,7 @@ fun CodecLabScreen(
     }
 
     var selectedResolverIndex by rememberSaveable { mutableStateOf(0) }
-    val resolvers = state.clientProfile.resolvers
+    val resolvers = state.masterDnsConfig.resolvers
     val safeResolver = resolvers.getOrNull(selectedResolverIndex.coerceIn(0, (resolvers.size - 1).coerceAtLeast(0)))
 
     LazyColumn(
@@ -215,7 +215,7 @@ fun CodecLabScreen(
             TelemetryCard {
                 SectionHeader(
                     "Live UDP DNS Probe",
-                    "Sends a real Slipstream TXT query via DatagramSocket"
+                    "Sends a real DNS TXT query via DatagramSocket"
                 )
                 if (resolvers.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

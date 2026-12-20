@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Slipstream"
+rootProject.name = "MasterDnsVPN"
 include(":app")

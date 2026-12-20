@@ -44,6 +44,7 @@ import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSiz
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,7 +70,6 @@ import com.example.slipstream.ui.screens.TunnelScreen
 import com.example.slipstream.ui.theme.ObsidianBg
 import com.example.slipstream.ui.theme.SlipstreamTheme
 import com.example.slipstream.ui.theme.SurfaceSlate
-import com.example.slipstream.vpn.HevVpnController
 import kotlinx.serialization.Serializable
 
 @Serializable data object TunnelRoute
@@ -105,7 +105,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val widthSizeClass = calculateWindowSizeClass(this).widthSizeClass
             SlipstreamTheme {
-                SlipstreamApp(
+                MasterDnsApp(
                     viewModel = viewModel,
                     useRail = widthSizeClass != WindowWidthSizeClass.Compact
                 )
@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SlipstreamApp(
+private fun MasterDnsApp(
     viewModel: AppStateViewModel,
     useRail: Boolean
 ) {
@@ -130,21 +130,22 @@ private fun SlipstreamApp(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.connectAfterVpnPermission()
+            viewModel.onVpnPermissionGranted()
         } else {
             viewModel.reportVpnPermissionDenied()
+        }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.vpnPermissionRequests.collect { prepareIntent ->
+            vpnPermissionLauncher.launch(prepareIntent)
         }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        val prepareIntent = HevVpnController.prepare(context)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
-            viewModel.connectAfterVpnPermission()
-        }
+        viewModel.initiateConnect()
     }
 
     val onConnectClick = {
@@ -153,12 +154,7 @@ private fun SlipstreamApp(
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            val prepareIntent = HevVpnController.prepare(context)
-            if (prepareIntent != null) {
-                vpnPermissionLauncher.launch(prepareIntent)
-            } else {
-                viewModel.connectAfterVpnPermission()
-            }
+            viewModel.initiateConnect()
         }
     }
 

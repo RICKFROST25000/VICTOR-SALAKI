@@ -65,8 +65,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.slipstream.R
-import com.example.slipstream.core.config.ResolverMode
-import com.example.slipstream.core.config.SlipstreamConfigRules
+import com.example.slipstream.core.config.MasterDnsEncryptionMethod
 import com.example.slipstream.ui.MainUiState
 import com.example.slipstream.ui.VpnStatus
 import com.example.slipstream.ui.components.CodeBlock
@@ -98,10 +97,13 @@ fun TunnelScreen(
     var showYamlPreview by rememberSaveable { mutableStateOf(false) }
     var showNativeDetails by rememberSaveable { mutableStateOf(false) }
 
-    val profile = state.clientProfile
+    val config = state.masterDnsConfig
     val vpnConfig = state.localVpnConfig
     val readiness = state.readiness
-    val isStarting = state.vpnStatus == VpnStatus.STARTING_CLIENT || state.vpnStatus == VpnStatus.STARTING_VPN
+    val isStarting = state.vpnStatus == VpnStatus.STARTING_CLIENT ||
+        state.vpnStatus == VpnStatus.VERIFYING_SOCKS5 ||
+        state.vpnStatus == VpnStatus.AWAITING_VPN_PERMISSION ||
+        state.vpnStatus == VpnStatus.STARTING_VPN
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.vpnStatus, state.connectedSinceMs) {
@@ -115,15 +117,20 @@ fun TunnelScreen(
 
     val statusAccent = when (state.vpnStatus) {
         VpnStatus.CONNECTED -> EmeraldLink
-        VpnStatus.STARTING_CLIENT, VpnStatus.STARTING_VPN -> SignalCyan
+        VpnStatus.STARTING_CLIENT,
+        VpnStatus.VERIFYING_SOCKS5,
+        VpnStatus.AWAITING_VPN_PERMISSION,
+        VpnStatus.STARTING_VPN -> SignalCyan
         VpnStatus.ERROR -> SignalRose
         VpnStatus.DISCONNECTED -> if (readiness?.canStartEndToEnd == true) SignalCyan else AmberPacing
     }
     val statusLabel = when (state.vpnStatus) {
         VpnStatus.CONNECTED -> "TUNNEL ACTIVE"
         VpnStatus.STARTING_CLIENT -> "STARTING CLIENT"
-        VpnStatus.STARTING_VPN -> "STARTING VPN"
-        VpnStatus.ERROR -> "ERROR"
+        VpnStatus.VERIFYING_SOCKS5 -> "PROBING SOCKS5"
+        VpnStatus.AWAITING_VPN_PERMISSION -> "VPN PERMISSION"
+        VpnStatus.STARTING_VPN -> "STARTING HEV"
+        VpnStatus.ERROR -> state.lastErrorCode?.label ?: "ERROR"
         VpnStatus.DISCONNECTED -> if (readiness?.canStartEndToEnd == true) "READY" else "SETUP NEEDED"
     }
 
@@ -131,9 +138,10 @@ fun TunnelScreen(
         runCatching {
             HevConfigWriter.buildYaml(
                 HevVpnConfig(
-                    localSocksPort = vpnConfig.localTcpPort,
-                    username = vpnConfig.socksUsername,
-                    password = vpnConfig.socksPassword,
+                    localSocksHost = vpnConfig.localSocksHost,
+                    localSocksPort = vpnConfig.localSocksPort,
+                    username = if (vpnConfig.socksAuthEnabled) vpnConfig.socksUsername else "",
+                    password = if (vpnConfig.socksAuthEnabled) vpnConfig.socksPassword else "",
                     udpMode = vpnConfig.hevUdpMode
                 )
             )
@@ -148,7 +156,7 @@ fun TunnelScreen(
     ) {
         item { Spacer(modifier = Modifier.height(4.dp)) }
 
-        // Hero Banner with client-only tunnel controls
+        // Hero Banner
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -189,7 +197,7 @@ fun TunnelScreen(
                         ) {
                             StatusPill(label = statusLabel, accent = statusAccent)
                             Text(
-                                text = "CLIENT · ALPN ${SlipstreamConfigRules.CLIENT_ALPN}",
+                                text = "NET: ${state.activeNetworkLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -209,12 +217,12 @@ fun TunnelScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = profile.profileName.ifBlank { "Slipstream Client" },
+                                    text = config.profileName.ifBlank { "MasterDnsVPN" },
                                     style = MaterialTheme.typography.headlineSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = profile.domain.ifBlank { "No VPS domain configured" },
+                                    text = config.domains.firstOrNull() ?: "No domain configured",
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
                                     color = SignalCyan
                                 )
@@ -268,10 +276,11 @@ fun TunnelScreen(
                                         )
                                         Spacer(Modifier.size(8.dp))
                                         Text(
-                                            if (state.vpnStatus == VpnStatus.STARTING_CLIENT) {
-                                                "Starting Client..."
-                                            } else {
-                                                "Starting VPN..."
+                                            when (state.vpnStatus) {
+                                                VpnStatus.STARTING_CLIENT -> "Starting MasterDnsVPN..."
+                                                VpnStatus.VERIFYING_SOCKS5 -> "Verifying SOCKS5..."
+                                                VpnStatus.AWAITING_VPN_PERMISSION -> "Awaiting Consent..."
+                                                else -> "Starting HEV..."
                                             }
                                         )
                                     }
@@ -316,15 +325,22 @@ fun TunnelScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 MetricChip(
-                    label = "CLIENT MTU",
-                    value = state.computedClientMtu?.let { "${it} B" } ?: "—",
+                    label = "SOCKS5",
+                    value = ":${vpnConfig.localSocksPort}",
                     accent = SignalCyan,
                     modifier = Modifier.weight(1f)
                 )
                 MetricChip(
-                    label = "LOOPBACK TCP",
-                    value = ":${vpnConfig.localTcpPort}",
-                    accent = MaterialTheme.colorScheme.onSurface,
+                    label = "CIPHER",
+                    value = when (config.encryptionMethod) {
+                        MasterDnsEncryptionMethod.NONE -> "NONE"
+                        MasterDnsEncryptionMethod.XOR -> "XOR"
+                        MasterDnsEncryptionMethod.CHACHA20 -> "CHACHA"
+                        MasterDnsEncryptionMethod.AES_128_GCM -> "AES128"
+                        MasterDnsEncryptionMethod.AES_192_GCM -> "AES192"
+                        MasterDnsEncryptionMethod.AES_256_GCM -> "AES256"
+                    },
+                    accent = if (config.encryptionMethod == MasterDnsEncryptionMethod.NONE) AmberPacing else EmeraldLink,
                     modifier = Modifier.weight(1f)
                 )
                 val vec = state.vectorSummary
@@ -340,7 +356,7 @@ fun TunnelScreen(
             }
         }
 
-        // Live Traffic & Uptime Monitoring (shown when connected or traffic recorded)
+        // Live Traffic & Uptime Monitoring
         if (state.vpnStatus == VpnStatus.CONNECTED || state.trafficTxBytes > 0L || state.trafficRxBytes > 0L) {
             item {
                 val uptimeText = state.connectedSinceMs?.let { start ->
@@ -372,7 +388,7 @@ fun TunnelScreen(
             }
         }
 
-        // Runtime Readiness Checklist (honest native binary, process, JNI, and VPN checks)
+        // Runtime Readiness Checklist
         item {
             val missingNative = readiness?.canStartEndToEnd == false
             TelemetryCard(
@@ -393,7 +409,7 @@ fun TunnelScreen(
                             tint = if (readiness?.canStartEndToEnd == true) EmeraldLink else AmberPacing,
                             modifier = Modifier.size(20.dp)
                         )
-                        Text("Client Runtime Readiness", style = MaterialTheme.typography.titleMedium)
+                        Text("Runtime Readiness", style = MaterialTheme.typography.titleMedium)
                     }
                     IconButton(
                         onClick = onRefreshReadiness,
@@ -412,18 +428,19 @@ fun TunnelScreen(
                     }
                 }
 
-                val clientBinOk = readiness?.slipstreamBinaryPresent == true &&
-                    readiness.slipstreamBinaryExecutable
-                val clientBinSubtitle = when {
-                    readiness?.slipstreamProcessRunning == true -> "Running on ${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort}"
-                    clientBinOk -> "Executable ready (${readiness?.slipstreamBinaryPath?.substringAfterLast('/') ?: "libslipstream-client.so"})"
-                    readiness?.slipstreamBinaryPresent == true -> "Present, but not executable (check useLegacyPackaging)"
-                    else -> "Missing libslipstream-client.so (client-only binary)"
+                val binOk = readiness?.masterDnsBinaryPresent == true &&
+                    readiness.masterDnsBinaryIsElf &&
+                    readiness.masterDnsBinaryExecutable
+                val binSubtitle = when {
+                    readiness?.masterDnsProcessRunning == true -> "Running (ABI ${readiness.detectedAbi})"
+                    binOk -> "ELF executable ready (${readiness?.detectedAbi})"
+                    readiness?.masterDnsBinaryPresent == true -> "Present, verify ELF & useLegacyPackaging"
+                    else -> "Missing libmasterdnsvpn-client.so (${readiness?.detectedAbi ?: "unknown"})"
                 }
                 ReadinessRow(
-                    title = "Slipstream client executable",
-                    subtitle = clientBinSubtitle,
-                    ok = clientBinOk || readiness?.slipstreamProcessRunning == true
+                    title = "MasterDnsVPN executable",
+                    subtitle = binSubtitle,
+                    ok = binOk || readiness?.masterDnsProcessRunning == true
                 )
 
                 ReadinessRow(
@@ -437,18 +454,18 @@ fun TunnelScreen(
                 )
 
                 ReadinessRow(
-                    title = "Local TCP loopback endpoint",
-                    subtitle = if (readiness?.localListenerReachable == true) {
-                        "Listening on ${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort}"
-                    } else {
-                        "Starts automatically on Connect (${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort})"
+                    title = "Local SOCKS5 handshake",
+                    subtitle = when {
+                        readiness?.socks5HandshakeOk == true -> "RFC 1928 OK on ${vpnConfig.localSocksHost}:${vpnConfig.localSocksPort}"
+                        readiness?.socks5Reachable == true -> "TCP open, handshake failed on ${vpnConfig.localSocksHost}:${vpnConfig.localSocksPort}"
+                        else -> "Starts automatically on Connect (${vpnConfig.localSocksHost}:${vpnConfig.localSocksPort})"
                     },
-                    ok = readiness?.localListenerReachable == true
+                    ok = readiness?.socks5HandshakeOk == true
                 )
 
                 ReadinessRow(
                     title = "Android VpnService consent",
-                    subtitle = if (readiness?.vpnPermissionGranted == true) "Granted" else "Will prompt on Connect",
+                    subtitle = if (readiness?.vpnPermissionGranted == true) "Granted" else "Will prompt after SOCKS5 check",
                     ok = readiness?.vpnPermissionGranted == true
                 )
 
@@ -486,7 +503,7 @@ fun TunnelScreen(
             }
         }
 
-        // Active Remote VPS Client Profile Summary
+        // Active MasterDnsVPN Summary
         item {
             TelemetryCard {
                 Row(
@@ -499,7 +516,7 @@ fun TunnelScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Filled.Dns, contentDescription = null, tint = SignalCyan, modifier = Modifier.size(19.dp))
-                        Text("VPS Client Profile", style = MaterialTheme.typography.titleMedium)
+                        Text("MasterDnsVPN Profile", style = MaterialTheme.typography.titleMedium)
                     }
                     Box(
                         modifier = Modifier
@@ -518,29 +535,18 @@ fun TunnelScreen(
                     }
                 }
 
-                profile.resolvers.forEachIndexed { idx, res ->
-                    val effectiveCc = profile.congestionControl.cliValue ?: res.mode.defaultCongestionControl
+                config.resolvers.forEachIndexed { idx, res ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "Path $idx  ·  ${res.formatCliArg()}",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "${res.mode.name.lowercase()} · cc=$effectiveCc",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        StatusPill(
-                            label = if (res.mode == ResolverMode.AUTHORITATIVE) "AUTH" else "REC",
-                            accent = if (res.mode == ResolverMode.AUTHORITATIVE) EmeraldLink else SignalCyan
+                        Text(
+                            text = "#$idx  ${res.formatAddress()}",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.onSurface
                         )
+                        StatusPill(label = "UDP/53", accent = SignalCyan)
                     }
                 }
 
@@ -551,7 +557,7 @@ fun TunnelScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Keep-alive: ${profile.keepAliveIntervalMs} ms",
+                        text = "Balance: ${config.resolverBalancingStrategy.label}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -559,16 +565,18 @@ fun TunnelScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        val hasKey = config.encryptionMethod == MasterDnsEncryptionMethod.NONE ||
+                            config.encryptionKey.isNotBlank()
                         Icon(
                             imageVector = Icons.Filled.Lock,
                             contentDescription = null,
                             modifier = Modifier.size(14.dp),
-                            tint = if (state.pinnedCertInfo != null) EmeraldLink else AmberPacing
+                            tint = if (hasKey) EmeraldLink else SignalRose
                         )
                         Text(
-                            text = if (state.pinnedCertInfo != null) "Leaf pinned" else "No cert pin",
+                            text = if (config.encryptionKey.isNotBlank()) "Key configured" else "Key missing",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (state.pinnedCertInfo != null) EmeraldLink else AmberPacing
+                            color = if (hasKey) EmeraldLink else SignalRose
                         )
                     }
                 }
@@ -592,7 +600,7 @@ fun TunnelScreen(
             }
         }
 
-        // Local HEV TUN Configuration Preview
+        // Local HEV TUN Preview
         item {
             TelemetryCard {
                 Row(
@@ -608,7 +616,7 @@ fun TunnelScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Local HEV TUN Config", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "tun0 · MTU 1500 · ${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort} · excludes self UID",
+                            text = "tun0 · MTU 1500 · ${vpnConfig.localSocksHost}:${vpnConfig.localSocksPort} · UID excluded",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -625,31 +633,29 @@ fun TunnelScreen(
             }
         }
 
-        // Honest UDP-over-TCP Capability Card
+        // Honest UDP relay requirement card
         item {
             val udpConfirmed = vpnConfig.hevUdpMode == "tcp" && vpnConfig.remoteSupportsHevUdpOverTcp
             val accent = if (udpConfirmed) SignalCyan else AmberPacing
-            val title = when {
-                udpConfirmed -> "UDP-over-TCP Enabled (VPS Confirmed)"
-                vpnConfig.hevUdpMode == "udp" -> "Native UDP Mode Not Supported Over Slipstream"
-                else -> stringResource(R.string.udp_warning_title)
-            }
-            val body = when {
-                udpConfirmed -> "HEV is configured with udp: 'tcp' and you confirmed your remote VPS SOCKS5 service supports HEV UDP-over-TCP relay."
-                vpnConfig.hevUdpMode == "udp" -> "Slipstream carries TCP streams only. Switch Local VPN to udp: 'tcp' with a HEV-compatible VPS SOCKS5 relay, or expect TCP-only traffic."
-                else -> stringResource(R.string.udp_warning_body)
-            }
             TelemetryCard(
                 borderColor = accent.copy(alpha = 0.35f),
                 containerColor = accent.copy(alpha = 0.08f)
             ) {
                 Text(
-                    text = title,
+                    text = if (udpConfirmed) {
+                        "UDP-over-TCP Enabled (VPS Confirmed)"
+                    } else {
+                        stringResource(R.string.udp_warning_title)
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     color = accent
                 )
                 Text(
-                    text = body,
+                    text = if (udpConfirmed) {
+                        "HEV is using udp: 'tcp' and you confirmed the remote VPS supports the required UDP-over-TCP relay protocol."
+                    } else {
+                        stringResource(R.string.udp_warning_body)
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -83,7 +83,7 @@ fun EngineScreen(
         consecutiveGoodTicks = goodTicks
     )
 
-    val mtu = state.computedClientMtu ?: 140
+    val mtu = 140
     val pacing = remember(pacingRateKb, cwndKb, rttUs, mtu) {
         ResolverPolicyEngine.computePacingBudget(
             pacingRateBytesPerSec = (pacingRateKb * 1024f).toLong(),
@@ -232,7 +232,7 @@ fun EngineScreen(
                                 val text = filteredLogs.joinToString("\n") {
                                     "${it.timestamp} [${it.level}] ${it.tag}: ${it.message}"
                                 }
-                                copyToClipboard(context, "Slipstream Logs", text, "Logs copied")
+                                copyToClipboard(context, "MasterDnsVPN Logs", text, "Logs copied")
                             }
                         )
                         CompactOutlineAction(

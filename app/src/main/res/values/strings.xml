@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Slipstream</string>
-    <string name="vpn_service_label">Slipstream VPN</string>
-    <string name="vpn_notification_title">Slipstream VPN</string>
-    <string name="vpn_notification_text">HEV is routing device traffic through Slipstream</string>
+    <string name="app_name">MasterDnsVPN</string>
+    <string name="vpn_service_label">MasterDnsVPN</string>
+    <string name="vpn_notification_title">MasterDnsVPN Active</string>
+    <string name="vpn_notification_text">HEV is routing device traffic via 127.0.0.1:18000</string>
     <string name="nav_tunnel">Tunnel</string>
     <string name="nav_config">Config</string>
     <string name="nav_codec">Codec</string>
@@ -17,9 +17,8 @@
     <string name="action_add_resolver">Add Resolver</string>
     <string name="action_run_vectors">Verify Vectors</string>
     <string name="action_send_probe">Send UDP Probe</string>
-    <string name="action_pick_cert">Import PEM</string>
-    <string name="udp_warning_title">TCP-Only Unless VPS Supports UDP Relay</string>
-    <string name="udp_warning_body">Slipstream forwards raw TCP streams only. UDP traffic via HEV requires a remote SOCKS5 server on your VPS that supports HEV UDP-over-TCP relay.</string>
+    <string name="udp_warning_title">UDP Relay Verification Required</string>
+    <string name="udp_warning_body">TCP traffic is forwarded via MasterDnsVPN SOCKS5 (127.0.0.1:18000). Do not assume HEV udp: tcp relay compatibility without verifying the required protocol on your remote VPS.</string>
     <string name="native_missing_title">Client native binaries pending build</string>
-    <string name="native_missing_body">This client-only app packages libslipstream-client.so and libhev-socks5-tunnel.so (arm64-v8a, armeabi-v7a) — never libslipstream-server.so. Build both via the GitHub Actions workflows and place them in app/src/main/jniLibs/ to enable full-device VPN forwarding.</string>
+    <string name="native_missing_body">This app packages libmasterdnsvpn-client.so and libhev-socks5-tunnel.so for arm64-v8a and armeabi-v7a in app/src/main/jniLibs/. Run the MasterDnsVPN + HEV GitHub Actions workflow to compile and bundle both.</string>
 </resources>

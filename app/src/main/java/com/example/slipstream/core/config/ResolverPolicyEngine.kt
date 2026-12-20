@@ -3,8 +3,10 @@ package com.example.slipstream.core.config
 import kotlin.math.ceil
 
 /**
- * Port of crates/slipstream-client/src/dns/resolver_policy.rs and pacing.rs.
+ * Resolver health scoring and pacing budget calculator.
  */
+enum class ResolverHealth { ACTIVE, STANDBY, DISABLED }
+
 object ResolverPolicyEngine {
     const val SCORE_EWMA_ALPHA = 0.2
     const val DEMOTE_AFTER_BAD_TICKS = 3

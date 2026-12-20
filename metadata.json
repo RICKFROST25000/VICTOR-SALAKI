@@ -1,6 +1,6 @@
 {
-  "name": "Slipstream",
-  "description": "Android companion and DNS-tunnel toolkit for Slipstream with HEV SOCKS5 VPN integration, DNS wire codec lab, golden vector verifier, SIP003 config builder, multipath resolver policy, and live UDP probing.",
+  "name": "MasterDnsVPN",
+  "description": "Android client integrating MasterDnsVPN with HEV SOCKS5 Tunnel and Android VpnService, local RFC 1928 SOCKS5 verification, network switch recovery, DNS codec lab, and resolver policy tools.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

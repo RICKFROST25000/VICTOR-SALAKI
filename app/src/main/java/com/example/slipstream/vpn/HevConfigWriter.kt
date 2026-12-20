@@ -3,17 +3,25 @@ package com.example.slipstream.vpn
 import android.content.Context
 import java.io.File
 
-/** Values passed by the Slipstream screen after the client listener is ready. */
+/**
+ * HEV SOCKS5 Tunnel YAML configuration values pointing to MasterDnsVPN's local SOCKS5 endpoint.
+ * Default matches upstream MasterDnsVPN: `127.0.0.1:18000`.
+ */
 data class HevVpnConfig(
-    val localSocksPort: Int = 10808,
+    val localSocksHost: String = "127.0.0.1",
+    val localSocksPort: Int = 18000,
     val username: String = "",
     val password: String = "",
-    /** Use "tcp" to carry UDP through a TCP-only Slipstream path. */
+    /** HEV udp mode: 'tcp' or 'udp'. Do not assume UDP-over-TCP works without VPS verification. */
     val udpMode: String = "tcp"
 )
 
 object HevConfigWriter {
     fun buildYaml(config: HevVpnConfig): String {
+        val host = config.localSocksHost.trim().ifEmpty { "127.0.0.1" }
+        require(host == "127.0.0.1" || host == "localhost") {
+            "HEV local SOCKS5 host must be loopback (127.0.0.1 or localhost)"
+        }
         require(config.localSocksPort in 1..65535) { "Invalid local SOCKS5 port" }
         require(config.udpMode == "tcp" || config.udpMode == "udp") {
             "HEV UDP mode must be 'tcp' or 'udp'"
@@ -34,7 +42,7 @@ object HevConfigWriter {
             appendLine("  icmp: 'off'")
             appendLine()
             appendLine("socks5:")
-            appendLine("  address: '127.0.0.1'")
+            appendLine("  address: ${yamlQuote(host)}")
             appendLine("  port: ${config.localSocksPort}")
             appendLine("  udp: '${config.udpMode}'")
             if (config.username.isNotEmpty()) {

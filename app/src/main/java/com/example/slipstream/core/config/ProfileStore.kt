@@ -4,7 +4,8 @@ import android.content.Context
 import kotlinx.serialization.json.Json
 
 /**
- * Persists remote VPS ClientProfile separately from LocalVpnConfig (HEV/VpnService).
+ * Persists MasterDnsConfig separately from LocalVpnConfig (HEV/VpnService).
+ * Sensitive encryption keys are kept only inside app-private storage (allowBackup=false).
  */
 class ProfileStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -13,15 +14,15 @@ class ProfileStore(context: Context) {
         encodeDefaults = true
     }
 
-    fun loadClientProfile(): ClientProfile {
-        val raw = prefs.getString(KEY_CLIENT_PROFILE, null) ?: return ClientProfile()
-        return runCatching { json.decodeFromString<ClientProfile>(raw) }
-            .getOrDefault(ClientProfile())
+    fun loadMasterDnsConfig(): MasterDnsConfig {
+        val raw = prefs.getString(KEY_MASTERDNS_CONFIG, null) ?: return MasterDnsConfig()
+        return runCatching { json.decodeFromString<MasterDnsConfig>(raw) }
+            .getOrDefault(MasterDnsConfig())
     }
 
-    fun saveClientProfile(profile: ClientProfile) {
-        val encoded = json.encodeToString(ClientProfile.serializer(), profile)
-        prefs.edit().putString(KEY_CLIENT_PROFILE, encoded).apply()
+    fun saveMasterDnsConfig(config: MasterDnsConfig) {
+        val encoded = json.encodeToString(MasterDnsConfig.serializer(), config)
+        prefs.edit().putString(KEY_MASTERDNS_CONFIG, encoded).apply()
     }
 
     fun loadLocalVpnConfig(): LocalVpnConfig {
@@ -36,8 +37,8 @@ class ProfileStore(context: Context) {
     }
 
     private companion object {
-        const val PREFS_NAME = "slipstream_client_profiles"
-        const val KEY_CLIENT_PROFILE = "client_profile_v2"
-        const val KEY_LOCAL_VPN_CONFIG = "local_vpn_config_v1"
+        const val PREFS_NAME = "masterdnsvpn_profiles"
+        const val KEY_MASTERDNS_CONFIG = "masterdns_config_v1"
+        const val KEY_LOCAL_VPN_CONFIG = "local_vpn_config_v2"
     }
 }

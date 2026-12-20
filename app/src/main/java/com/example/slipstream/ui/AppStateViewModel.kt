@@ -5,38 +5,46 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.slipstream.core.config.CertPinInspector
-import com.example.slipstream.core.config.ClientProfile
-import com.example.slipstream.core.config.CongestionControlOption
 import com.example.slipstream.core.config.LocalVpnConfig
-import com.example.slipstream.core.config.PinnedCertInfo
+import com.example.slipstream.core.config.MasterDnsCompression
+import com.example.slipstream.core.config.MasterDnsConfig
+import com.example.slipstream.core.config.MasterDnsConfigRules
+import com.example.slipstream.core.config.MasterDnsEncryptionMethod
+import com.example.slipstream.core.config.MasterDnsLogLevel
 import com.example.slipstream.core.config.ProfileStore
-import com.example.slipstream.core.config.ResolverMode
+import com.example.slipstream.core.config.ResolverBalancingStrategy
 import com.example.slipstream.core.config.ResolverSpec
-import com.example.slipstream.core.config.Sip003Option
-import com.example.slipstream.core.config.Sip003Parser
-import com.example.slipstream.core.config.SlipstreamConfigRules
+import com.example.slipstream.core.config.TunnelErrorCode
 import com.example.slipstream.core.dns.DnsProbeResult
 import com.example.slipstream.core.dns.LiveDnsProbeClient
 import com.example.slipstream.core.dns.VectorSuiteSummary
 import com.example.slipstream.core.dns.VectorVerifier
 import com.example.slipstream.vpn.HevVpnController
 import com.example.slipstream.vpn.HevVpnService
+import com.example.slipstream.vpn.MasterDnsVPNProcessManager
+import com.example.slipstream.vpn.ProcessStartError
 import com.example.slipstream.vpn.RuntimeReadiness
-import com.example.slipstream.vpn.SlipstreamProcessManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -56,26 +64,24 @@ data class LogEntry(
 enum class VpnStatus {
     DISCONNECTED,
     STARTING_CLIENT,
+    VERIFYING_SOCKS5,
+    AWAITING_VPN_PERMISSION,
     STARTING_VPN,
     CONNECTED,
     ERROR
 }
 
 data class MainUiState(
-    val clientProfile: ClientProfile = ClientProfile(),
+    val masterDnsConfig: MasterDnsConfig = MasterDnsConfig(),
     val localVpnConfig: LocalVpnConfig = LocalVpnConfig(),
     val validationErrors: List<String> = emptyList(),
-    val computedClientMtu: Int? = null,
     val vpnStatus: VpnStatus = VpnStatus.DISCONNECTED,
-    val vpnMessage: String = "Disconnected — client & HEV idle",
+    val vpnMessage: String = "Disconnected — MasterDnsVPN & HEV idle",
+    val lastErrorCode: TunnelErrorCode? = null,
     val clientProcessRunning: Boolean = false,
     val readiness: RuntimeReadiness? = null,
     val checkingReadiness: Boolean = false,
-    val pinnedCertInfo: PinnedCertInfo? = null,
-    val certError: String? = null,
-    val sip003Input: String = "",
-    val sip003Parsed: List<Sip003Option> = emptyList(),
-    val sip003Error: String? = null,
+    val activeNetworkLabel: String = "Checking...",
     val vectorSummary: VectorSuiteSummary? = null,
     val runningVectors: Boolean = false,
     val probeRunning: Boolean = false,
@@ -94,29 +100,82 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
-    private var monitorJob: Job? = null
+    private val _vpnPermissionRequests = MutableSharedFlow<Intent>(extraBufferCapacity = 1)
+    val vpnPermissionRequests: SharedFlow<Intent> = _vpnPermissionRequests.asSharedFlow()
 
-    private val processManager = SlipstreamProcessManager(
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val connectionMutex = Mutex()
+    private var monitorJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var lastTransportType: Int? = null
+    private var networkCallbackRegistered = false
+
+    private val connectivityManager =
+        application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    private val processManager = MasterDnsVPNProcessManager(
         context = application,
         onLog = { isErr, line ->
-            appendLog(if (isErr) LogLevel.ERROR else LogLevel.INFO, "CLIENT", line)
+            appendLog(if (isErr) LogLevel.ERROR else LogLevel.INFO, "MDNS", line)
         },
-        onUnexpectedExit = { exitCode ->
-            handleUnexpectedClientExit(exitCode)
+        onUnexpectedExit = { exitCode, errorCode ->
+            handleUnexpectedClientExit(exitCode, errorCode)
         }
     )
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val nextTransport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> return
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkCapabilities.TRANSPORT_WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkCapabilities.TRANSPORT_CELLULAR
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkCapabilities.TRANSPORT_ETHERNET
+                else -> -1
+            }
+            val label = transportLabel(nextTransport)
+            val previous = lastTransportType
+            lastTransportType = nextTransport
+            _uiState.update { it.copy(activeNetworkLabel = label) }
+
+            if (previous != null && previous != nextTransport) {
+                onUnderlyingNetworkChanged(label)
+            }
+        }
+
+        override fun onLost(network: Network) {
+            val current = _uiState.value
+            if (current.vpnStatus == VpnStatus.CONNECTED || current.clientProcessRunning) {
+                appendLog(
+                    LogLevel.WARN,
+                    TunnelErrorCode.NETWORK_CHANGED.label,
+                    "Underlying network lost — awaiting recovery"
+                )
+                _uiState.update {
+                    it.copy(
+                        activeNetworkLabel = "Offline",
+                        lastErrorCode = TunnelErrorCode.NETWORK_CHANGED
+                    )
+                }
+            }
+        }
+    }
 
     private val vpnStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val state = intent?.getStringExtra("state").orEmpty()
             val message = intent?.getStringExtra("message").orEmpty()
+            val rawErrorCode = intent?.getStringExtra(HevVpnService.EXTRA_ERROR_CODE)
+            val errorCode = rawErrorCode?.let { name ->
+                runCatching { TunnelErrorCode.valueOf(name) }.getOrNull()
+            }
+
             when (state) {
                 "connected" -> {
                     _uiState.update {
                         it.copy(
                             vpnStatus = VpnStatus.CONNECTED,
                             vpnMessage = message.ifBlank { "Tunnel connected" },
+                            lastErrorCode = null,
                             connectedSinceMs = it.connectedSinceMs ?: System.currentTimeMillis()
                         )
                     }
@@ -126,15 +185,17 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 "error" -> {
                     stopMonitoringLoop()
                     processManager.stop()
+                    val code = errorCode ?: TunnelErrorCode.HEV_START_FAILED
                     _uiState.update {
                         it.copy(
                             vpnStatus = VpnStatus.ERROR,
-                            vpnMessage = message.ifBlank { "HEV error" },
+                            vpnMessage = message.ifBlank { "HEV tunnel failed to start" },
+                            lastErrorCode = code,
                             clientProcessRunning = false,
                             connectedSinceMs = null
                         )
                     }
-                    appendLog(LogLevel.ERROR, "HEV", message.ifBlank { "HEV tunnel error" })
+                    appendLog(LogLevel.ERROR, code.label, message.ifBlank { "HEV tunnel error" })
                 }
                 else -> {
                     stopMonitoringLoop()
@@ -143,6 +204,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         it.copy(
                             vpnStatus = VpnStatus.DISCONNECTED,
                             vpnMessage = message.ifBlank { "VPN disconnected" },
+                            lastErrorCode = null,
                             clientProcessRunning = false,
                             connectedSinceMs = null,
                             trafficTxBytes = 0L,
@@ -157,24 +219,20 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     }
 
     init {
-        val loadedClient = store.loadClientProfile()
+        val loadedConfig = store.loadMasterDnsConfig()
         val loadedVpn = store.loadLocalVpnConfig()
-        val sipBundle = Sip003Parser.fromClientProfile(loadedClient, loadedVpn)
+        val validation = MasterDnsConfigRules.validate(loadedConfig, loadedVpn)
         _uiState.update {
             it.copy(
-                clientProfile = loadedClient,
+                masterDnsConfig = loadedConfig,
                 localVpnConfig = loadedVpn,
-                validationErrors = SlipstreamConfigRules.validate(loadedClient, loadedVpn),
-                computedClientMtu = SlipstreamConfigRules.computeClientMtu(loadedClient.domain).getOrNull(),
-                sip003Input = sipBundle.pluginOptions
+                validationErrors = validation.errors,
+                activeNetworkLabel = currentTransportLabel()
             )
         }
-        if (loadedClient.certPemContent.isNotBlank()) {
-            inspectCertPem(loadedClient.certPemContent)
-        }
-        parseSip003(sipBundle.pluginOptions)
         registerVpnReceiver()
-        appendLog(LogLevel.INFO, "APP", "Slipstream client initialized")
+        registerNetworkMonitor()
+        appendLog(LogLevel.INFO, "APP", "MasterDnsVPN client initialized (ABI=${MasterDnsVPNProcessManager.detectPreferredAbi()})")
         refreshReadiness()
         runGoldenVectors()
     }
@@ -190,23 +248,88 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun registerNetworkMonitor() {
+        val cm = connectivityManager ?: return
+        runCatching {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun currentTransportLabel(): String {
+        val cm = connectivityManager ?: return "Unknown"
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return "Offline"
+        val transport = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkCapabilities.TRANSPORT_WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkCapabilities.TRANSPORT_CELLULAR
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkCapabilities.TRANSPORT_ETHERNET
+            else -> -1
+        }
+        lastTransportType = transport
+        return transportLabel(transport)
+    }
+
+    private fun transportLabel(transport: Int): String = when (transport) {
+        NetworkCapabilities.TRANSPORT_WIFI -> "Wi-Fi"
+        NetworkCapabilities.TRANSPORT_CELLULAR -> "Mobile Data"
+        NetworkCapabilities.TRANSPORT_ETHERNET -> "Ethernet"
+        else -> "Other"
+    }
+
+    private fun onUnderlyingNetworkChanged(newLabel: String) {
+        val current = _uiState.value
+        if (current.vpnStatus != VpnStatus.CONNECTED && !current.clientProcessRunning) return
+
+        appendLog(
+            LogLevel.WARN,
+            TunnelErrorCode.NETWORK_CHANGED.label,
+            "Network switched to $newLabel"
+        )
+        _uiState.update { it.copy(lastErrorCode = TunnelErrorCode.NETWORK_CHANGED) }
+
+        if (current.masterDnsConfig.autoReconnectOnNetworkChange) {
+            reconnectJob?.cancel()
+            reconnectJob = viewModelScope.launch {
+                delay(1200L)
+                appendLog(LogLevel.INFO, "NET", "Reconnecting MasterDnsVPN after switch to $newLabel")
+                disconnect()
+                delay(400L)
+                initiateConnect()
+            }
+        }
+    }
+
     override fun onCleared() {
+        reconnectJob?.cancel()
         stopMonitoringLoop()
         processManager.stop()
+        if (networkCallbackRegistered) {
+            runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+            networkCallbackRegistered = false
+        }
         runCatching { getApplication<Application>().unregisterReceiver(vpnStateReceiver) }
         super.onCleared()
     }
 
     fun appendLog(level: LogLevel, tag: String, message: String) {
+        val state = _uiState.value
+        val sanitized = MasterDnsConfigRules.redactSecrets(
+            line = message,
+            encryptionKey = state.masterDnsConfig.encryptionKey,
+            socksPassword = state.localVpnConfig.socksPassword
+        )
         val entry = LogEntry(
             id = UUID.randomUUID().toString(),
             timestamp = timeFormat.format(Date()),
             level = level,
             tag = tag,
-            message = message
+            message = sanitized
         )
         _uiState.update { current ->
-            current.copy(logs = (listOf(entry) + current.logs).take(200))
+            current.copy(logs = (listOf(entry) + current.logs).take(250))
         }
     }
 
@@ -215,12 +338,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshReadiness() {
-        val port = _uiState.value.localVpnConfig.localTcpPort
+        val vpn = _uiState.value.localVpnConfig
         viewModelScope.launch {
             _uiState.update { it.copy(checkingReadiness = true) }
             val result = HevVpnController.probeReadiness(
                 context = getApplication(),
-                localPort = port,
+                localHost = vpn.localSocksHost,
+                localPort = vpn.localSocksPort,
+                username = if (vpn.socksAuthEnabled) vpn.socksUsername else "",
+                password = if (vpn.socksAuthEnabled) vpn.socksPassword else "",
                 clientProcessRunning = processManager.isRunning
             )
             val stats = HevVpnController.readStatsOrNull()
@@ -238,94 +364,166 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Full client-side connect sequence:
-     * 1. Validate client + local VPN config.
-     * 2. Verify native libraries (`libhev-socks5-tunnel.so` and `libslipstream-client.so` or existing listener).
-     * 3. Launch `libslipstream-client.so` via ProcessBuilder if not already listening on 127.0.0.1:<port>.
-     * 4. Start HEV VpnService connected to 127.0.0.1:<port>.
+     * Required startup sequence:
+     * 1. Validate MasterDnsVPN & local HEV config.
+     * 2. Start MasterDnsVPN executable (`ProcessBuilder`).
+     * 3. Verify local SOCKS5 listener via RFC 1928/1929 handshake.
+     * 4. Request Android VPN permission if required.
+     * 5-7. Establish TUN, start HEV, and verify forwarding inside HevVpnService.
+     * 8. Update UI to CONNECTED only after service broadcasts verified success.
      */
-    fun connectAfterVpnPermission() {
-        val state = _uiState.value
-        val errors = SlipstreamConfigRules.validate(state.clientProfile, state.localVpnConfig)
-        if (errors.isNotEmpty()) {
-            val msg = errors.first()
-            _uiState.update { it.copy(vpnStatus = VpnStatus.ERROR, vpnMessage = msg) }
-            appendLog(LogLevel.ERROR, "CFG", msg)
-            return
-        }
-
+    fun initiateConnect() {
         viewModelScope.launch {
-            val port = state.localVpnConfig.localTcpPort
-            val readiness = HevVpnController.probeReadiness(
-                context = getApplication(),
-                localPort = port,
-                clientProcessRunning = processManager.isRunning
-            )
-            _uiState.update { it.copy(readiness = readiness) }
-
-            if (!readiness.localListenerReachable) {
-                if (!readiness.slipstreamBinaryPresent) {
-                    val msg = "libslipstream-client.so is not packaged in jniLibs and no listener is active on 127.0.0.1:$port."
-                    _uiState.update { it.copy(vpnStatus = VpnStatus.ERROR, vpnMessage = msg) }
-                    appendLog(LogLevel.WARN, "CLIENT", msg)
+            if (!connectionMutex.tryLock()) {
+                appendLog(LogLevel.WARN, "ORCH", "Connection attempt ignored (already in progress)")
+                return@launch
+            }
+            try {
+                val state = _uiState.value
+                val config = state.masterDnsConfig
+                val vpn = state.localVpnConfig
+                val validation = MasterDnsConfigRules.validate(config, vpn)
+                if (validation.errors.isNotEmpty()) {
+                    val code = validation.primaryErrorCode ?: TunnelErrorCode.DNS_FAILURE
+                    val msg = validation.errors.first()
+                    setError(code, msg)
                     return@launch
                 }
 
+                // Step 2 & 3: Start MasterDnsVPN and verify real SOCKS5 handshake on 127.0.0.1:18000
                 _uiState.update {
                     it.copy(
                         vpnStatus = VpnStatus.STARTING_CLIENT,
-                        vpnMessage = "Starting slipstream-client on 127.0.0.1:$port..."
+                        vpnMessage = "Starting MasterDnsVPN (${MasterDnsVPNProcessManager.detectPreferredAbi()})...",
+                        lastErrorCode = null
                     )
                 }
-                val startResult = processManager.startAndWaitReady(
-                    profile = state.clientProfile,
-                    localPort = port
+
+                val readiness = HevVpnController.probeReadiness(
+                    context = getApplication(),
+                    localHost = vpn.localSocksHost,
+                    localPort = vpn.localSocksPort,
+                    username = if (vpn.socksAuthEnabled) vpn.socksUsername else "",
+                    password = if (vpn.socksAuthEnabled) vpn.socksPassword else "",
+                    clientProcessRunning = processManager.isRunning
                 )
-                if (startResult.isFailure) {
-                    val msg = startResult.exceptionOrNull()?.message ?: "Failed to start slipstream-client"
+                _uiState.update { it.copy(readiness = readiness) }
+
+                if (!readiness.socks5HandshakeOk) {
+                    if (!readiness.masterDnsBinaryPresent || !readiness.masterDnsBinaryIsElf) {
+                        setError(
+                            TunnelErrorCode.MASTERDNSVPN_PROCESS_FAILED,
+                            "libmasterdnsvpn-client.so is not packaged for ABI '${readiness.detectedAbi}'."
+                        )
+                        return@launch
+                    }
+
                     _uiState.update {
                         it.copy(
-                            vpnStatus = VpnStatus.ERROR,
-                            vpnMessage = msg,
-                            clientProcessRunning = false
+                            vpnStatus = VpnStatus.VERIFYING_SOCKS5,
+                            vpnMessage = "Waiting for SOCKS5 handshake on ${vpn.localSocksHost}:${vpn.localSocksPort}..."
                         )
                     }
-                    appendLog(LogLevel.ERROR, "CLIENT", msg)
+                    val startResult = processManager.startAndWaitSocks5(config = config, vpnConfig = vpn)
+                    if (startResult.isFailure) {
+                        val err = startResult.exceptionOrNull()
+                        val code = (err as? ProcessStartError)?.code ?: TunnelErrorCode.MASTERDNSVPN_PROCESS_FAILED
+                        setError(code, err?.message ?: "Failed to start MasterDnsVPN")
+                        return@launch
+                    }
+                    _uiState.update { it.copy(clientProcessRunning = true) }
+                    appendLog(
+                        LogLevel.INFO,
+                        "SOCKS5",
+                        "RFC 1928 handshake verified on ${vpn.localSocksHost}:${vpn.localSocksPort}"
+                    )
+                } else {
+                    appendLog(
+                        LogLevel.INFO,
+                        "SOCKS5",
+                        "Active SOCKS5 endpoint verified on ${vpn.localSocksHost}:${vpn.localSocksPort}"
+                    )
+                }
+
+                if (!readiness.hevLibraryLoaded) {
+                    setError(
+                        TunnelErrorCode.HEV_START_FAILED,
+                        "libhev-socks5-tunnel.so is not packaged in this build."
+                    )
                     return@launch
                 }
-                _uiState.update { it.copy(clientProcessRunning = true) }
-                appendLog(LogLevel.INFO, "CLIENT", "Loopback TCP listener ready on 127.0.0.1:$port")
-            } else {
-                appendLog(LogLevel.INFO, "CLIENT", "Using active loopback listener on 127.0.0.1:$port")
-            }
 
-            if (!readiness.hevLibraryLoaded) {
-                val msg = "libhev-socks5-tunnel.so is not packaged yet; build it via .github/workflows/hev-android.yml."
-                _uiState.update { it.copy(vpnStatus = VpnStatus.ERROR, vpnMessage = msg) }
-                appendLog(LogLevel.WARN, "HEV", msg)
-                return@launch
-            }
+                // Step 4: Request Android VPN permission if necessary
+                val prepareIntent = HevVpnController.prepare(getApplication())
+                if (prepareIntent != null) {
+                    _uiState.update {
+                        it.copy(
+                            vpnStatus = VpnStatus.AWAITING_VPN_PERMISSION,
+                            vpnMessage = "Awaiting Android VPN permission..."
+                        )
+                    }
+                    _vpnPermissionRequests.tryEmit(prepareIntent)
+                    return@launch
+                }
 
-            _uiState.update {
-                it.copy(
-                    vpnStatus = VpnStatus.STARTING_VPN,
-                    vpnMessage = "Starting HEV VpnService on 127.0.0.1:$port..."
-                )
+                // Steps 5-7: Establish TUN, start HEV, verify forwarding inside HevVpnService
+                startHevServiceLocked(vpn)
+            } finally {
+                connectionMutex.unlock()
             }
-            HevVpnController.start(
-                context = getApplication(),
-                localPort = port,
-                username = state.localVpnConfig.socksUsername,
-                password = state.localVpnConfig.socksPassword,
-                udpMode = state.localVpnConfig.hevUdpMode
-            )
         }
     }
 
-    /** Disconnects HEV VpnService first, then terminates `libslipstream-client.so`. */
+    fun onVpnPermissionGranted() {
+        viewModelScope.launch {
+            connectionMutex.withLock {
+                startHevServiceLocked(_uiState.value.localVpnConfig)
+            }
+        }
+    }
+
+    private fun startHevServiceLocked(vpn: LocalVpnConfig) {
+        _uiState.update {
+            it.copy(
+                vpnStatus = VpnStatus.STARTING_VPN,
+                vpnMessage = "Establishing TUN and starting HEV via ${vpn.localSocksHost}:${vpn.localSocksPort}..."
+            )
+        }
+        HevVpnController.start(
+            context = getApplication(),
+            localHost = vpn.localSocksHost,
+            localPort = vpn.localSocksPort,
+            username = if (vpn.socksAuthEnabled) vpn.socksUsername else "",
+            password = if (vpn.socksAuthEnabled) vpn.socksPassword else "",
+            udpMode = vpn.hevUdpMode
+        )
+    }
+
+    fun reportVpnPermissionDenied() {
+        processManager.stop()
+        _uiState.update {
+            it.copy(
+                clientProcessRunning = false,
+                vpnStatus = VpnStatus.DISCONNECTED,
+                vpnMessage = "VPN permission denied — stopped MasterDnsVPN",
+                lastErrorCode = null
+            )
+        }
+        appendLog(LogLevel.WARN, "VPN", "VPN permission was denied by the user")
+        refreshReadiness()
+    }
+
+    /**
+     * Required shutdown sequence:
+     * 1. Stop HEV.
+     * 2. Close VPN interface (handled by HevVpnService).
+     * 3. Stop MasterDnsVPN process.
+     * 4. Release resources (monitoring job + temp config files).
+     */
     fun disconnect() {
+        reconnectJob?.cancel()
         stopMonitoringLoop()
-        appendLog(LogLevel.INFO, "HEV", "Stopping HEV VPN service before slipstream-client")
+        appendLog(LogLevel.INFO, "ORCH", "Stopping HEV VPN before terminating MasterDnsVPN")
         HevVpnController.stop(getApplication())
         processManager.stop()
         _uiState.update {
@@ -333,6 +531,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 clientProcessRunning = false,
                 vpnStatus = VpnStatus.DISCONNECTED,
                 vpnMessage = "Disconnected",
+                lastErrorCode = null,
                 connectedSinceMs = null,
                 trafficTxBytes = 0L,
                 trafficRxBytes = 0L
@@ -341,18 +540,32 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         refreshReadiness()
     }
 
-    private fun handleUnexpectedClientExit(exitCode: Int) {
+    private fun handleUnexpectedClientExit(exitCode: Int, errorCode: TunnelErrorCode) {
         stopMonitoringLoop()
-        val msg = "slipstream-client stopped unexpectedly (exit code $exitCode); stopping VPN to avoid blackhole."
+        val msg = "MasterDnsVPN exited unexpectedly (code=$exitCode, ${errorCode.label}); closing VPN."
         HevVpnController.stop(getApplication())
         _uiState.update {
             it.copy(
                 clientProcessRunning = false,
                 vpnStatus = VpnStatus.ERROR,
                 vpnMessage = msg,
+                lastErrorCode = errorCode,
                 connectedSinceMs = null
             )
         }
+        appendLog(LogLevel.ERROR, errorCode.label, msg)
+    }
+
+    private fun setError(code: TunnelErrorCode, message: String) {
+        _uiState.update {
+            it.copy(
+                vpnStatus = VpnStatus.ERROR,
+                vpnMessage = message,
+                lastErrorCode = code,
+                clientProcessRunning = processManager.isRunning
+            )
+        }
+        appendLog(LogLevel.ERROR, code.label, message)
     }
 
     private fun startMonitoringLoop() {
@@ -375,23 +588,12 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         monitorJob = null
     }
 
-    fun reportVpnPermissionDenied() {
-        val msg = "VPN permission was denied by the user"
-        _uiState.update { it.copy(vpnStatus = VpnStatus.DISCONNECTED, vpnMessage = msg) }
-        appendLog(LogLevel.WARN, "VPN", msg)
-    }
-
-    fun updateClientProfile(transform: (ClientProfile) -> ClientProfile) {
+    fun updateMasterDnsConfig(transform: (MasterDnsConfig) -> MasterDnsConfig) {
         _uiState.update { current ->
-            val updated = transform(current.clientProfile)
-            store.saveClientProfile(updated)
-            val errors = SlipstreamConfigRules.validate(updated, current.localVpnConfig)
-            val mtu = SlipstreamConfigRules.computeClientMtu(updated.domain).getOrNull()
-            current.copy(
-                clientProfile = updated,
-                validationErrors = errors,
-                computedClientMtu = mtu
-            )
+            val updated = transform(current.masterDnsConfig)
+            store.saveMasterDnsConfig(updated)
+            val validation = MasterDnsConfigRules.validate(updated, current.localVpnConfig)
+            current.copy(masterDnsConfig = updated, validationErrors = validation.errors)
         }
     }
 
@@ -399,120 +601,61 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { current ->
             val updated = transform(current.localVpnConfig)
             store.saveLocalVpnConfig(updated)
-            val errors = SlipstreamConfigRules.validate(current.clientProfile, updated)
-            current.copy(
-                localVpnConfig = updated,
-                validationErrors = errors
-            )
+            val validation = MasterDnsConfigRules.validate(current.masterDnsConfig, updated)
+            current.copy(localVpnConfig = updated, validationErrors = validation.errors)
         }
     }
 
-    fun addResolver(rawInput: String, mode: ResolverMode): String? {
-        val parsed = SlipstreamConfigRules.parseResolverWithMtu(
+    fun addDomain(rawDomain: String): String? {
+        val normalized = MasterDnsConfigRules.normalizeDomain(rawDomain)
+            .getOrElse { return it.message ?: "Invalid domain" }
+        val exists = _uiState.value.masterDnsConfig.domains.any { it.equals(normalized, ignoreCase = true) }
+        if (exists) return "Domain already exists: $normalized"
+        updateMasterDnsConfig { it.copy(domains = it.domains + normalized) }
+        appendLog(LogLevel.INFO, "CFG", "Added tunnel domain $normalized")
+        return null
+    }
+
+    fun removeDomain(domain: String) {
+        updateMasterDnsConfig { it.copy(domains = it.domains.filterNot { d -> d == domain }) }
+    }
+
+    fun addResolver(rawInput: String): String? {
+        val spec = MasterDnsConfigRules.parseResolver(
             input = rawInput,
-            mode = mode,
             id = "res-${UUID.randomUUID().toString().take(8)}"
-        )
-        val spec = parsed.getOrElse { return it.message ?: "Invalid resolver" }
-        val duplicate = _uiState.value.clientProfile.resolvers.any {
+        ).getOrElse { return it.message ?: "Invalid resolver" }
+        val duplicate = _uiState.value.masterDnsConfig.resolvers.any {
             it.formatAddress().equals(spec.formatAddress(), ignoreCase = true)
         }
         if (duplicate) return "Duplicate resolver address ${spec.formatAddress()}"
-        updateClientProfile { it.copy(resolvers = it.resolvers + spec) }
-        appendLog(LogLevel.INFO, "CFG", "Added ${mode.name.lowercase()} resolver ${spec.formatCliArg()}")
+        updateMasterDnsConfig { it.copy(resolvers = it.resolvers + spec) }
+        appendLog(LogLevel.INFO, "CFG", "Added DNS resolver ${spec.formatAddress()}")
         return null
     }
 
     fun removeResolver(id: String) {
-        updateClientProfile { it.copy(resolvers = it.resolvers.filterNot { r -> r.id == id }) }
+        updateMasterDnsConfig { it.copy(resolvers = it.resolvers.filterNot { r -> r.id == id }) }
     }
 
-    fun toggleResolverMode(id: String) {
-        updateClientProfile { profile ->
-            profile.copy(
-                resolvers = profile.resolvers.map { r ->
-                    if (r.id == id) {
-                        val next = if (r.mode == ResolverMode.RECURSIVE) {
-                            ResolverMode.AUTHORITATIVE
-                        } else {
-                            ResolverMode.RECURSIVE
-                        }
-                        r.copy(mode = next)
-                    } else {
-                        r
-                    }
-                }
-            )
-        }
+    fun updateEncryptionMethod(method: MasterDnsEncryptionMethod) {
+        updateMasterDnsConfig { it.copy(encryptionMethod = method) }
     }
 
-    fun moveResolverUp(id: String) {
-        updateClientProfile { profile ->
-            val list = profile.resolvers.toMutableList()
-            val idx = list.indexOfFirst { it.id == id }
-            if (idx > 0) {
-                val item = list.removeAt(idx)
-                list.add(idx - 1, item)
-            }
-            profile.copy(resolvers = list)
-        }
+    fun updateUploadCompression(compression: MasterDnsCompression) {
+        updateMasterDnsConfig { it.copy(uploadCompression = compression) }
     }
 
-    fun updateCongestionControl(option: CongestionControlOption) {
-        updateClientProfile { it.copy(congestionControl = option) }
+    fun updateDownloadCompression(compression: MasterDnsCompression) {
+        updateMasterDnsConfig { it.copy(downloadCompression = compression) }
     }
 
-    fun inspectCertPem(pem: String) {
-        updateClientProfile { it.copy(certPemContent = pem) }
-        if (pem.isBlank()) {
-            _uiState.update { it.copy(pinnedCertInfo = null, certError = null) }
-            return
-        }
-        CertPinInspector.inspectPem(pem)
-            .onSuccess { info ->
-                _uiState.update { it.copy(pinnedCertInfo = info, certError = null) }
-                appendLog(LogLevel.INFO, "TLS", "Pinned leaf cert verified: ${info.sha256Fingerprint.take(23)}...")
-            }
-            .onFailure { err ->
-                _uiState.update { it.copy(pinnedCertInfo = null, certError = err.message) }
-                appendLog(LogLevel.ERROR, "TLS", err.message ?: "Invalid PEM")
-            }
+    fun updateBalancingStrategy(strategy: ResolverBalancingStrategy) {
+        updateMasterDnsConfig { it.copy(resolverBalancingStrategy = strategy) }
     }
 
-    fun importCertFromUri(uri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = runCatching {
-                getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
-                    stream.bufferedReader().readText()
-                } ?: error("Could not open selected file")
-            }
-            withContext(Dispatchers.Main) {
-                result.onSuccess { text ->
-                    inspectCertPem(text)
-                    updateClientProfile { it.copy(certPath = uri.lastPathSegment ?: "pinned-cert.pem") }
-                }.onFailure { err ->
-                    _uiState.update { it.copy(certError = err.message) }
-                    appendLog(LogLevel.ERROR, "TLS", "Cert import failed: ${err.message}")
-                }
-            }
-        }
-    }
-
-    fun parseSip003(raw: String) {
-        val parsed = Sip003Parser.parsePluginOptions(raw)
-        parsed.onSuccess { options ->
-            _uiState.update { it.copy(sip003Input = raw, sip003Parsed = options, sip003Error = null) }
-        }.onFailure { err ->
-            _uiState.update { it.copy(sip003Input = raw, sip003Parsed = emptyList(), sip003Error = err.message) }
-        }
-    }
-
-    fun syncSip003FromClient() {
-        val opts = Sip003Parser.fromClientProfile(
-            _uiState.value.clientProfile,
-            _uiState.value.localVpnConfig
-        ).pluginOptions
-        parseSip003(opts)
+    fun updateLogLevel(level: MasterDnsLogLevel) {
+        updateMasterDnsConfig { it.copy(logLevel = level) }
     }
 
     fun updateCodecInput(input: String, isHex: Boolean, queryId: String) {
@@ -529,17 +672,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(vectorSummary = summary, runningVectors = false) }
             if (summary != null) {
                 val lvl = if (summary.failed == 0) LogLevel.INFO else LogLevel.ERROR
-                appendLog(lvl, "DNS", "Golden vectors verified: ${summary.passed}/${summary.total} passed")
-            } else {
-                appendLog(LogLevel.ERROR, "DNS", "Could not load assets/dns-vectors.json")
+                appendLog(lvl, "DNS", "Wire vectors verified: ${summary.passed}/${summary.total} passed")
             }
         }
     }
 
     fun sendLiveProbe(resolver: ResolverSpec, payload: ByteArray) {
         if (_uiState.value.probeRunning) return
-        val domain = SlipstreamConfigRules.normalizeDomain(_uiState.value.clientProfile.domain)
-            .getOrDefault("tunnel.example.com")
+        val firstDomain = _uiState.value.masterDnsConfig.domains.firstOrNull().orEmpty()
+        val domain = MasterDnsConfigRules.normalizeDomain(firstDomain).getOrDefault("v.example.com")
         viewModelScope.launch {
             _uiState.update { it.copy(probeRunning = true) }
             appendLog(LogLevel.INFO, "PROBE", "Sending TXT query to ${resolver.formatAddress()} for $domain")

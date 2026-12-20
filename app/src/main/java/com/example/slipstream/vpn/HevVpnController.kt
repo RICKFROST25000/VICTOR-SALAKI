@@ -9,24 +9,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 data class RuntimeReadiness(
-    val slipstreamBinaryPresent: Boolean,
-    val slipstreamBinaryExecutable: Boolean,
-    val slipstreamBinaryPath: String,
-    val slipstreamProcessRunning: Boolean,
+    val masterDnsBinaryPresent: Boolean,
+    val masterDnsBinaryExecutable: Boolean,
+    val masterDnsBinaryIsElf: Boolean,
+    val detectedAbi: String,
+    val masterDnsBinaryPath: String,
+    val masterDnsProcessRunning: Boolean,
     val hevLibraryLoaded: Boolean,
     val hevLibraryMessage: String,
     val vpnPermissionGranted: Boolean,
-    val localListenerReachable: Boolean,
-    val localListenerPort: Int,
+    val socks5Reachable: Boolean,
+    val socks5HandshakeOk: Boolean,
+    val socks5Host: String,
+    val socks5Port: Int,
     val isHevRunning: Boolean
 ) {
     val canStartEndToEnd: Boolean
-        get() = hevLibraryLoaded && (slipstreamBinaryPresent || localListenerReachable)
+        get() = hevLibraryLoaded && ((masterDnsBinaryPresent && masterDnsBinaryIsElf) || socks5HandshakeOk)
 
     val allReady: Boolean
-        get() = hevLibraryLoaded &&
-            (slipstreamBinaryPresent || localListenerReachable) &&
-            vpnPermissionGranted
+        get() = canStartEndToEnd && vpnPermissionGranted
 }
 
 object HevVpnController {
@@ -35,13 +37,15 @@ object HevVpnController {
 
     fun start(
         context: Context,
-        localPort: Int = 10808,
+        localHost: String = "127.0.0.1",
+        localPort: Int = 18000,
         username: String = "",
         password: String = "",
         udpMode: String = "tcp"
     ) {
         val intent = Intent(context, HevVpnService::class.java).apply {
             action = HevVpnService.ACTION_START
+            putExtra(HevVpnService.EXTRA_LOCAL_HOST, localHost)
             putExtra(HevVpnService.EXTRA_LOCAL_PORT, localPort)
             putExtra(HevVpnService.EXTRA_USERNAME, username)
             putExtra(HevVpnService.EXTRA_PASSWORD, password)
@@ -64,10 +68,13 @@ object HevVpnController {
 
     suspend fun probeReadiness(
         context: Context,
+        localHost: String,
         localPort: Int,
+        username: String,
+        password: String,
         clientProcessRunning: Boolean
     ): RuntimeReadiness = withContext(Dispatchers.IO) {
-        val binary = SlipstreamProcessManager.inspectBinary(context)
+        val binary = MasterDnsVPNProcessManager.inspectBinary(context)
         val loaded = TProxyService.isLibraryLoaded()
         val libMsg = if (loaded) {
             "libhev-socks5-tunnel.so loaded"
@@ -80,18 +87,28 @@ object HevVpnController {
             false
         }
         val vpnGranted = runCatching { VpnService.prepare(context) == null }.getOrDefault(false)
-        val reachable = SlipstreamProcessManager.isPortListening(localPort, timeoutMs = 500)
+        val probe = Socks5Probe.probeHandshake(
+            host = localHost,
+            port = localPort,
+            username = username,
+            password = password,
+            timeoutMs = 600
+        )
 
         RuntimeReadiness(
-            slipstreamBinaryPresent = binary.exists,
-            slipstreamBinaryExecutable = binary.executable,
-            slipstreamBinaryPath = binary.path,
-            slipstreamProcessRunning = clientProcessRunning,
+            masterDnsBinaryPresent = binary.exists,
+            masterDnsBinaryExecutable = binary.executable,
+            masterDnsBinaryIsElf = binary.isElfBinary,
+            detectedAbi = binary.detectedAbi,
+            masterDnsBinaryPath = binary.path,
+            masterDnsProcessRunning = clientProcessRunning,
             hevLibraryLoaded = loaded,
             hevLibraryMessage = libMsg,
             vpnPermissionGranted = vpnGranted,
-            localListenerReachable = reachable,
-            localListenerPort = localPort,
+            socks5Reachable = probe.tcpReachable,
+            socks5HandshakeOk = probe.handshakeOk,
+            socks5Host = localHost,
+            socks5Port = localPort,
             isHevRunning = running
         )
     }

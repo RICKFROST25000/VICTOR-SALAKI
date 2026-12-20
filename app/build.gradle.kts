@@ -52,7 +52,7 @@ android {
 
     packaging {
         jniLibs {
-            // Required so ProcessBuilder can execute libslipstream-client.so from nativeLibraryDir.
+            // Required so ProcessBuilder can execute libmasterdnsvpn-client.so from nativeLibraryDir.
             useLegacyPackaging = true
         }
         resources {
