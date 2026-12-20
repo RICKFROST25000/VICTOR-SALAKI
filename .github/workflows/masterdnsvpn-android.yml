@@ -11,7 +11,7 @@ on:
       masterdnsvpn-ref:
         description: Branch, tag, or commit SHA in RICKFROST25000/MasterDnsVPN.
         required: false
-        default: main
+        default: "main"
         type: string
   push:
     branches: [main]
@@ -27,9 +27,9 @@ env:
 
 jobs:
   build-android:
-    name: Build native libraries and Android APK
+    name: Build native components and Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     steps:
       - name: Check out Android application
@@ -44,6 +44,46 @@ jobs:
           ref: ${{ github.event.inputs['masterdnsvpn-ref'] || 'main' }}
           path: masterdnsvpn-src
           fetch-depth: 1
+          token: ${{ secrets.MASTERDNSVPN_REPO_TOKEN || github.token }}
+
+      - name: Validate inputs and prepare isolated build folders
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${ANDROID_API}" =~ ^[0-9]+$ ]] || (( ANDROID_API < 24 )); then
+            echo "::error::ANDROID_API must be a whole number greater than or equal to 24."
+            exit 1
+          fi
+
+          test -f masterdnsvpn-src/go.mod || {
+            echo "::error::MasterDnsVPN go.mod was not found. Check the repository and ref."
+            exit 1
+          }
+          test -d masterdnsvpn-src/cmd/client || {
+            echo "::error::MasterDnsVPN client entry point cmd/client was not found."
+            exit 1
+          }
+          test -s masterdnsvpn-src/LICENSE || {
+            echo "::error::MasterDnsVPN LICENSE file was not found."
+            exit 1
+          }
+
+          # Build outputs are deliberately isolated. Go and ndk-build never write
+          # into the same directory, and only validated files enter native-staging.
+          rm -rf native-build native-staging
+          mkdir -p \
+            native-build/masterdnsvpn/arm64-v8a \
+            native-build/masterdnsvpn/armeabi-v7a \
+            native-build/hev-obj \
+            native-build/hev-libs \
+            native-staging/jniLibs/arm64-v8a \
+            native-staging/jniLibs/armeabi-v7a \
+            native-staging/licenses
+
+          cp masterdnsvpn-src/LICENSE native-staging/licenses/MASTERDNSVPN-LICENSE.txt
+          echo "Prepared isolated native build folders."
+          find native-build native-staging -maxdepth 3 -type d -print | sort
 
       - name: Set up Android NDK
         id: setup-ndk
@@ -68,77 +108,51 @@ jobs:
           go mod download
           go test ./...
 
-      - name: Create native library staging folders
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! [[ "${ANDROID_API}" =~ ^[0-9]+$ ]] || (( ANDROID_API < 24 )); then
-            echo "::error::ANDROID_API must be a number greater than or equal to 24."
-            exit 1
-          fi
-
-          rm -rf native-staging
-          mkdir -p \
-            native-staging/jniLibs/arm64-v8a \
-            native-staging/jniLibs/armeabi-v7a \
-            native-staging/checksums/arm64-v8a \
-            native-staging/checksums/armeabi-v7a \
-            native-staging/licenses
-
-          test -s masterdnsvpn-src/LICENSE
-          cp masterdnsvpn-src/LICENSE native-staging/licenses/MASTERDNSVPN-LICENSE.txt
-
-      - name: Build MasterDnsVPN Android executables
+      - name: Build MasterDnsVPN Android executables into isolated output folders
         shell: bash
         run: |
           set -euo pipefail
 
           source_dir="${GITHUB_WORKSPACE}/masterdnsvpn-src"
-          output_root="${GITHUB_WORKSPACE}/native-staging/jniLibs"
-          checksum_root="${GITHUB_WORKSPACE}/native-staging/checksums"
+          output_root="${GITHUB_WORKSPACE}/native-build/masterdnsvpn"
           ndk_root="${{ steps.setup-ndk.outputs.ndk-path }}"
           toolchain="${ndk_root}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-          test -f "${source_dir}/go.mod"
-          test -d "${source_dir}/cmd/client"
+          test -x "${toolchain}/aarch64-linux-android${ANDROID_API}-clang"
+          test -x "${toolchain}/armv7a-linux-androideabi${ANDROID_API}-clang"
 
-          for abi in arm64-v8a armeabi-v7a; do
-            output_dir="${output_root}/${abi}"
-            checksum_dir="${checksum_root}/${abi}"
-            output_bin="${output_dir}/libmasterdnsvpn-client.so"
-            mkdir -p "${output_dir}" "${checksum_dir}"
+          build_one() {
+            local abi="$1"
+            local goarch="$2"
+            local goarm="$3"
+            local clang="$4"
+            local expected_machine="$5"
+            local output_bin="${output_root}/${abi}/masterdnsvpn-client"
 
-            if [[ "${abi}" == "arm64-v8a" ]]; then
-              goarch="arm64"
-              expected_machine="AArch64"
-              clang="${toolchain}/aarch64-linux-android${ANDROID_API}-clang"
-            else
-              goarch="arm"
-              expected_machine="ARM"
-              clang="${toolchain}/armv7a-linux-androideabi${ANDROID_API}-clang"
-            fi
+            mkdir -p "$(dirname "${output_bin}")"
+            echo "Building MasterDnsVPN for android/${goarch} (${abi})."
 
-            test -x "${clang}" || {
-              echo "::error::Android NDK compiler not found: ${clang}"
-              exit 1
-            }
-
-            echo "Building MasterDnsVPN for android/${goarch} (${abi})"
             pushd "${source_dir}" >/dev/null
             if [[ "${goarch}" == "arm64" ]]; then
-              GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="${clang}" \
+              env GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="${clang}" \
                 go build -trimpath -buildvcs=false -ldflags="-s -w" \
                 -o "${output_bin}" ./cmd/client
             else
-              GOOS=android GOARCH=arm GOARM=7 CGO_ENABLED=1 CC="${clang}" \
+              env GOOS=android GOARCH=arm GOARM="${goarm}" CGO_ENABLED=1 CC="${clang}" \
                 go build -trimpath -buildvcs=false -ldflags="-s -w" \
                 -o "${output_bin}" ./cmd/client
             fi
             popd >/dev/null
 
+            test -s "${output_bin}" || {
+              echo "::error::Go build completed without producing ${output_bin}."
+              exit 1
+            }
             chmod 755 "${output_bin}"
-            test -s "${output_bin}"
 
+            local header
+            local machine
+            local elf_type
             header="$(readelf -h "${output_bin}")"
             machine="$(printf '%s\n' "${header}" | awk -F: '/Machine:/ {sub(/^[[:space:]]+/, "", $2); print $2}')"
             elf_type="$(printf '%s\n' "${header}" | awk -F: '/Type:/ {print $2}' | awk '{print $1}')"
@@ -148,22 +162,30 @@ jobs:
               exit 1
             }
             [[ "${elf_type}" == "DYN" || "${elf_type}" == "EXEC" ]] || {
-              echo "::error::MasterDnsVPN output is not an executable ELF file: type '${elf_type}'."
+              echo "::error::MasterDnsVPN output is not an executable ELF: type '${elf_type}'."
               exit 1
             }
-
-            # Store checksum entries as basenames so they remain valid when verified
-            # from the staged folder or after the artifact is downloaded elsewhere.
-            checksum_file="${checksum_dir}/libmasterdnsvpn-client.so.sha256"
-            (
-              cd "${output_dir}"
-              sha256sum libmasterdnsvpn-client.so > "${checksum_file}"
-              sha256sum -c "${checksum_file}"
-            )
-
+            test -x "${output_bin}"
             file "${output_bin}"
-            echo "Verified MasterDnsVPN ${abi}: ${machine}, ELF ${elf_type}"
-          done
+            echo "Verified MasterDnsVPN ${abi}: ${machine}, ELF ${elf_type}."
+          }
+
+          build_one \
+            arm64-v8a \
+            arm64 \
+            "" \
+            "${toolchain}/aarch64-linux-android${ANDROID_API}-clang" \
+            AArch64
+
+          build_one \
+            armeabi-v7a \
+            arm \
+            7 \
+            "${toolchain}/armv7a-linux-androideabi${ANDROID_API}-clang" \
+            ARM
+
+          echo "MasterDnsVPN build outputs:"
+          find "${output_root}" -maxdepth 3 -type f -exec ls -lh {} \;
 
       - name: Download official HEV SOCKS5 Tunnel source
         shell: bash
@@ -179,9 +201,10 @@ jobs:
 
           test -f "${RUNNER_TEMP}/hev-socks5-tunnel/Android.mk"
           test -f "${RUNNER_TEMP}/hev-socks5-tunnel/Application.mk"
-          test -f "${RUNNER_TEMP}/hev-socks5-tunnel/LICENSE"
+          test -s "${RUNNER_TEMP}/hev-socks5-tunnel/LICENSE"
+          git -C "${RUNNER_TEMP}/hev-socks5-tunnel" rev-parse HEAD
 
-      - name: Build HEV Android JNI libraries
+      - name: Build HEV Android JNI libraries into a separate output folder
         shell: bash
         run: |
           set -euo pipefail
@@ -189,34 +212,31 @@ jobs:
           ndk_root="${{ steps.setup-ndk.outputs.ndk-path }}"
           ndk_build="${ndk_root}/ndk-build"
           hev_dir="${RUNNER_TEMP}/hev-socks5-tunnel"
-          output_root="${GITHUB_WORKSPACE}/native-staging/jniLibs"
-          checksum_root="${GITHUB_WORKSPACE}/native-staging/checksums"
+          hev_obj="${GITHUB_WORKSPACE}/native-build/hev-obj"
+          hev_libs="${GITHUB_WORKSPACE}/native-build/hev-libs"
 
           test -x "${ndk_build}"
 
-          # Build each ABI separately so NDK object files cannot be reused across ABIs.
-          for abi in arm64-v8a armeabi-v7a; do
-            mkdir -p "${RUNNER_TEMP}/hev-obj/${abi}"
-            "${ndk_build}" \
-              NDK_PROJECT_PATH="${hev_dir}" \
-              APP_BUILD_SCRIPT="${hev_dir}/Android.mk" \
-              NDK_APPLICATION_MK="${hev_dir}/Application.mk" \
-              NDK_OUT="${RUNNER_TEMP}/hev-obj/${abi}" \
-              NDK_LIBS_OUT="${output_root}" \
-              APP_ABI="${abi}" \
-              APP_PLATFORM="android-${ANDROID_API}" \
-              APP_OPTIM=release
+          # Build both ABIs into native-build/hev-libs. This folder is separate
+          # from native-build/masterdnsvpn, preventing ndk-build from touching Go output.
+          "${ndk_build}" \
+            NDK_PROJECT_PATH="${hev_dir}" \
+            APP_BUILD_SCRIPT="${hev_dir}/Android.mk" \
+            NDK_APPLICATION_MK="${hev_dir}/Application.mk" \
+            NDK_OUT="${hev_obj}" \
+            NDK_LIBS_OUT="${hev_libs}" \
+            APP_ABI="arm64-v8a armeabi-v7a" \
+            APP_PLATFORM="android-${ANDROID_API}" \
+            APP_OPTIM=release
 
-            lib="${output_root}/${abi}/libhev-socks5-tunnel.so"
-            checksum_file="${checksum_root}/${abi}/libhev-socks5-tunnel.so.sha256"
+          for abi in arm64-v8a armeabi-v7a; do
+            lib="${hev_libs}/${abi}/libhev-socks5-tunnel.so"
             test -s "${lib}" || {
-              echo "::error::HEV output missing for ${abi}: ${lib}"
+              echo "::error::HEV did not produce the expected shared library: ${lib}"
+              echo "HEV output tree:"
+              find "${hev_libs}" -maxdepth 4 -type f -print 2>/dev/null || true
               exit 1
             }
-
-            header="$(readelf -h "${lib}")"
-            machine="$(printf '%s\n' "${header}" | awk -F: '/Machine:/ {sub(/^[[:space:]]+/, "", $2); print $2}')"
-            elf_type="$(printf '%s\n' "${header}" | awk -F: '/Type:/ {print $2}' | awk '{print $1}')"
 
             if [[ "${abi}" == "arm64-v8a" ]]; then
               expected_machine="AArch64"
@@ -224,12 +244,16 @@ jobs:
               expected_machine="ARM"
             fi
 
+            header="$(readelf -h "${lib}")"
+            machine="$(printf '%s\n' "${header}" | awk -F: '/Machine:/ {sub(/^[[:space:]]+/, "", $2); print $2}')"
+            elf_type="$(printf '%s\n' "${header}" | awk -F: '/Type:/ {print $2}' | awk '{print $1}')"
+
             [[ "${machine}" == "${expected_machine}" ]] || {
               echo "::error::Wrong HEV ABI for ${abi}: got '${machine}', expected '${expected_machine}'."
               exit 1
             }
             [[ "${elf_type}" == "DYN" ]] || {
-              echo "::error::HEV output is not an ELF shared library: type '${elf_type}'."
+              echo "::error::HEV output is not an ELF shared object: type '${elf_type}'."
               exit 1
             }
             readelf -Ws "${lib}" | grep -F 'JNI_OnLoad' >/dev/null || {
@@ -237,59 +261,96 @@ jobs:
               exit 1
             }
 
-            (
-              cd "${output_root}/${abi}"
-              sha256sum libhev-socks5-tunnel.so > "${checksum_file}"
-              sha256sum -c "${checksum_file}"
-            )
-
-            echo "Verified HEV ${abi}: ${machine}, JNI_OnLoad present"
+            echo "Verified HEV ${abi}: ${machine}, JNI_OnLoad present."
+            file "${lib}"
           done
 
           cp "${hev_dir}/LICENSE" native-staging/licenses/HEV-LICENSE.txt
+          echo "HEV build outputs:"
+          find "${hev_libs}" -maxdepth 3 -type f -exec ls -lh {} \;
 
-      - name: Record native build metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            echo "MasterDnsVPN repository: RICKFROST25000/MasterDnsVPN"
-            echo "MasterDnsVPN requested ref: ${MASTERDNSVPN_REF}"
-            echo "MasterDnsVPN resolved commit: $(git -C masterdnsvpn-src rev-parse HEAD)"
-            echo "HEV version: ${HEV_VERSION}"
-            echo "HEV resolved commit: $(git -C "${RUNNER_TEMP}/hev-socks5-tunnel" rev-parse HEAD)"
-            echo "Android native API: ${ANDROID_API}"
-            echo "NDK version: ${NDK_VERSION}"
-          } > native-staging/BUILD-METADATA.txt
-
-      - name: Stage native libraries into the Android app
+      - name: Assemble and verify the single native staging folder
         shell: bash
         run: |
           set -euo pipefail
 
-          # Remove old native binaries first so stale Slipstream libraries cannot enter the APK.
-          rm -rf app/src/main/jniLibs
-          mkdir -p app/src/main/jniLibs app/src/main/assets/licenses
+          staging="${GITHUB_WORKSPACE}/native-staging/jniLibs"
+          go_root="${GITHUB_WORKSPACE}/native-build/masterdnsvpn"
+          hev_root="${GITHUB_WORKSPACE}/native-build/hev-libs"
 
           for abi in arm64-v8a armeabi-v7a; do
-            mkdir -p "app/src/main/jniLibs/${abi}"
+            target="${staging}/${abi}"
+            go_binary="${go_root}/${abi}/masterdnsvpn-client"
+            hev_library="${hev_root}/${abi}/libhev-socks5-tunnel.so"
 
-            cp "native-staging/jniLibs/${abi}/libmasterdnsvpn-client.so" \
-              "app/src/main/jniLibs/${abi}/libmasterdnsvpn-client.so"
-            cp "native-staging/jniLibs/${abi}/libhev-socks5-tunnel.so" \
-              "app/src/main/jniLibs/${abi}/libhev-socks5-tunnel.so"
+            test -s "${go_binary}" || {
+              echo "::error::MasterDnsVPN output is missing for ${abi}: ${go_binary}"
+              echo "Go output tree:"
+              find "${go_root}" -maxdepth 4 -type f -print 2>/dev/null || true
+              exit 1
+            }
+            test -s "${hev_library}" || {
+              echo "::error::HEV output is missing for ${abi}: ${hev_library}"
+              echo "HEV output tree:"
+              find "${hev_root}" -maxdepth 4 -type f -print 2>/dev/null || true
+              exit 1
+            }
 
-            chmod 755 "app/src/main/jniLibs/${abi}/libmasterdnsvpn-client.so"
+            install -m 755 "${go_binary}" "${target}/libmasterdnsvpn-client.so"
+            install -m 644 "${hev_library}" "${target}/libhev-socks5-tunnel.so"
 
             (
-              cd "native-staging/jniLibs/${abi}"
-              sha256sum -c "${GITHUB_WORKSPACE}/native-staging/checksums/${abi}/libmasterdnsvpn-client.so.sha256"
-              sha256sum -c "${GITHUB_WORKSPACE}/native-staging/checksums/${abi}/libhev-socks5-tunnel.so.sha256"
+              cd "${target}"
+              sha256sum libmasterdnsvpn-client.so > libmasterdnsvpn-client.so.sha256
+              sha256sum libhev-socks5-tunnel.so > libhev-socks5-tunnel.so.sha256
+              sha256sum -c libmasterdnsvpn-client.so.sha256
+              sha256sum -c libhev-socks5-tunnel.so.sha256
             )
           done
 
-          cp native-staging/licenses/MASTERDNSVPN-LICENSE.txt app/src/main/assets/licenses/
-          cp native-staging/licenses/HEV-LICENSE.txt app/src/main/assets/licenses/
+          test -s native-staging/licenses/MASTERDNSVPN-LICENSE.txt
+          test -s native-staging/licenses/HEV-LICENSE.txt
+
+          echo "Complete native staging tree:"
+          find native-staging -type f -exec ls -lh {} \; | sort
+
+      - name: Stage verified native libraries into the Android app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          staging="${GITHUB_WORKSPACE}/native-staging/jniLibs"
+          app_jni="${GITHUB_WORKSPACE}/app/src/main/jniLibs"
+
+          # Validate every source before removing any existing app libraries.
+          for abi in arm64-v8a armeabi-v7a; do
+            source_dir="${staging}/${abi}"
+            for library in libmasterdnsvpn-client.so libhev-socks5-tunnel.so; do
+              test -s "${source_dir}/${library}" || {
+                echo "::error::Staged native library is missing: ${source_dir}/${library}"
+                find "${GITHUB_WORKSPACE}/native-staging" -maxdepth 5 -type f -print || true
+                exit 1
+              }
+              (cd "${source_dir}" && sha256sum -c "${library}.sha256")
+            done
+          done
+
+          # Only replace app jniLibs after all four source libraries pass validation.
+          rm -rf "${app_jni}"
+          mkdir -p "${app_jni}" "${GITHUB_WORKSPACE}/app/src/main/assets/licenses"
+
+          for abi in arm64-v8a armeabi-v7a; do
+            mkdir -p "${app_jni}/${abi}"
+            install -m 755 \
+              "${staging}/${abi}/libmasterdnsvpn-client.so" \
+              "${app_jni}/${abi}/libmasterdnsvpn-client.so"
+            install -m 644 \
+              "${staging}/${abi}/libhev-socks5-tunnel.so" \
+              "${app_jni}/${abi}/libhev-socks5-tunnel.so"
+          done
+
+          install -m 644 native-staging/licenses/MASTERDNSVPN-LICENSE.txt app/src/main/assets/licenses/
+          install -m 644 native-staging/licenses/HEV-LICENSE.txt app/src/main/assets/licenses/
 
           manager_file="$(find app/src/main -type f -name 'MasterDnsVPNProcessManager.kt' -print -quit)"
           test -n "${manager_file}" || {
@@ -306,9 +367,9 @@ jobs:
             exit 1
           }
 
-          hev_jni="$(find app/src/main -type f -name 'TProxyService.java' -print -quit)"
+          hev_jni="$(find app/src/main -type f \( -name 'TProxyService.java' -o -name 'TProxyService.kt' \) -print -quit)"
           test -n "${hev_jni}" || {
-            echo "::error::HEV TProxyService.java JNI bridge was not found."
+            echo "::error::HEV TProxyService JNI bridge source was not found."
             exit 1
           }
           grep -F 'System.loadLibrary("hev-socks5-tunnel")' "${hev_jni}" >/dev/null || {
@@ -321,21 +382,35 @@ jobs:
             exit 1
           fi
 
-          if find app/src/main/jniLibs -type f -iname '*slipstream*' -print -quit | grep -q .; then
+          if find "${app_jni}" -type f -iname '*slipstream*' -print -quit | grep -q .; then
             echo "::error::Unexpected Slipstream native binary found in jniLibs."
             exit 1
           fi
 
-          expected_count=4
-          actual_count="$(find app/src/main/jniLibs -type f -name '*.so' | wc -l | tr -d ' ')"
-          [[ "${actual_count}" == "${expected_count}" ]] || {
-            echo "::error::Expected exactly ${expected_count} native .so files, found ${actual_count}."
-            find app/src/main/jniLibs -type f -print
+          actual_count="$(find "${app_jni}" -type f -name '*.so' | wc -l | tr -d ' ')"
+          [[ "${actual_count}" == "4" ]] || {
+            echo "::error::Expected exactly four native .so files, found ${actual_count}."
+            find "${app_jni}" -type f -print
             exit 1
           }
 
-          echo "Native libraries staged successfully:"
-          find app/src/main/jniLibs -type f -print | sort
+          echo "Verified app native libraries:"
+          find "${app_jni}" -type f -print | sort
+
+      - name: Record native build metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "Android application commit: $(git rev-parse HEAD)"
+            echo "MasterDnsVPN repository: RICKFROST25000/MasterDnsVPN"
+            echo "MasterDnsVPN requested ref: ${MASTERDNSVPN_REF}"
+            echo "MasterDnsVPN resolved commit: $(git -C masterdnsvpn-src rev-parse HEAD)"
+            echo "HEV version: ${HEV_VERSION}"
+            echo "HEV resolved commit: $(git -C "${RUNNER_TEMP}/hev-socks5-tunnel" rev-parse HEAD)"
+            echo "Android native API: ${ANDROID_API}"
+            echo "NDK version: ${NDK_VERSION}"
+          } > native-staging/BUILD-METADATA.txt
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -352,32 +427,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null
+          (yes || true) | sdkmanager --licenses >/dev/null
           sdkmanager \
             'platforms;android-36' \
             'build-tools;36.0.0' \
             'platform-tools'
-
-      - name: Ensure debug signing keystore exists
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -f debug.keystore ]]; then
-            if [[ -f debug.keystore.base64 ]]; then
-              base64 --decode debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname 'CN=Android Debug,O=Android,C=US'
-            fi
-          fi
-          test -s debug.keystore
 
       - name: Run Android unit tests and build debug APK
         shell: bash
@@ -386,11 +440,12 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
-      - name: Verify APK contents, ABI and signature
+      - name: Verify APK contents, native architectures, and signature
         shell: bash
         run: |
           set -euo pipefail
-          apk='app/build/outputs/apk/debug/app-debug.apk'
+
+          apk="${GITHUB_WORKSPACE}/app/build/outputs/apk/debug/app-debug.apk"
           test -s "${apk}" || {
             echo "::error::Debug APK was not created: ${apk}"
             exit 1
@@ -399,9 +454,9 @@ jobs:
           entries="$(unzip -Z1 "${apk}")"
           for abi in arm64-v8a armeabi-v7a; do
             if [[ "${abi}" == "arm64-v8a" ]]; then
-              expected_machine='AArch64'
+              expected_machine="AArch64"
             else
-              expected_machine='ARM'
+              expected_machine="ARM"
             fi
 
             for library in libmasterdnsvpn-client.so libhev-socks5-tunnel.so; do
@@ -440,10 +495,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload staged native libraries and checksums
+      - name: Upload complete native staging folder
         uses: actions/upload-artifact@v4
         with:
-          name: masterdnsvpn-hev-native-libs
+          name: masterdnsvpn-hev-native-staging
           path: native-staging/
           if-no-files-found: error
           retention-days: 14
