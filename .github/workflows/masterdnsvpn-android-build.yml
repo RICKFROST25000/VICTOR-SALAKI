@@ -1,0 +1,167 @@
+
+name: MasterDnsVPN Android Client Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: MasterDnsVPN branch, tag, or commit
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.abi }}
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            goarch: arm64
+            expected_machine: AArch64
+            output: masterdnsvpn-client-arm64-v8a
+
+          - abi: armeabi-v7a
+            goarch: arm
+            goarm: "7"
+            expected_machine: ARM
+            output: masterdnsvpn-client-armeabi-v7a
+
+    steps:
+      - name: Checkout MasterDnsVPN source
+        uses: actions/checkout@v6
+        with:
+          repository: masterking32/MasterDnsVPN
+          ref: ${{ inputs.upstream_ref }}
+          path: masterdnsvpn
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: masterdnsvpn/go.mod
+          cache: true
+          cache-dependency-path: masterdnsvpn/go.sum
+
+      - name: Display build environment
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+
+      - name: Download Go dependencies
+        working-directory: masterdnsvpn
+        run: go mod download
+
+      - name: Run upstream tests
+        working-directory: masterdnsvpn
+        run: go test ./...
+
+      - name: Build Android client
+        working-directory: masterdnsvpn
+        env:
+          TARGET_ARCH: ${{ matrix.goarch }}
+          TARGET_ARM: ${{ matrix.goarm }}
+          OUTPUT_NAME: ${{ matrix.output }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p ../dist
+
+          export GOOS=android
+          export GOARCH="$TARGET_ARCH"
+          export CGO_ENABLED=0
+
+          if [ "$TARGET_ARCH" = "arm" ]; then
+            export GOARM="$TARGET_ARM"
+          fi
+
+          go build \
+            -trimpath \
+            -buildvcs=false \
+            -ldflags="-s -w" \
+            -o "../dist/$OUTPUT_NAME" \
+            ./cmd/client
+
+      - name: Verify Android executable architecture
+        env:
+          BINARY: dist/${{ matrix.output }}
+          EXPECTED: ${{ matrix.expected_machine }}
+        run: |
+          set -euo pipefail
+
+          test -s "$BINARY"
+
+          echo "Checking $BINARY"
+          file "$BINARY"
+          readelf -h "$BINARY"
+
+          readelf -h "$BINARY" |
+            grep -q "Machine:.*$EXPECTED"
+
+          echo "Architecture verification passed."
+
+      - name: Calculate SHA256
+        run: |
+          sha256sum dist/${{ matrix.output }} \
+            > dist/${{ matrix.output }}.sha256
+
+      - name: Upload architecture artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: masterdnsvpn-android-${{ matrix.abi }}
+          path: |
+            dist/${{ matrix.output }}
+            dist/${{ matrix.output }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  package:
+    name: Package Android binaries
+    runs-on: ubuntu-24.04
+    needs: build
+
+    steps:
+      - name: Download architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: masterdnsvpn-android-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify both binaries
+        run: |
+          set -euo pipefail
+
+          test -s dist/masterdnsvpn-client-arm64-v8a
+          test -s dist/masterdnsvpn-client-armeabi-v7a
+
+          readelf -h dist/masterdnsvpn-client-arm64-v8a |
+            grep -q "Machine:.*AArch64"
+
+          readelf -h dist/masterdnsvpn-client-armeabi-v7a |
+            grep -q "Machine:.*ARM"
+
+          echo "Both Android architectures verified."
+
+      - name: Create distribution archive
+        run: |
+          cd dist
+          zip masterdnsvpn-android-client-binaries.zip \
+            masterdnsvpn-client-arm64-v8a \
+            masterdnsvpn-client-arm64-v8a.sha256 \
+            masterdnsvpn-client-armeabi-v7a \
+            masterdnsvpn-client-armeabi-v7a.sha256
+
+      - name: Upload final package
+        uses: actions/upload-artifact@v4
+        with:
+          name: masterdnsvpn-android-client-binaries
+          path: dist/masterdnsvpn-android-client-binaries.zip
+          if-no-files-found: error
+          retention-days: 30
