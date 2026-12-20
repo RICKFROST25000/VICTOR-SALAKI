@@ -370,6 +370,70 @@ class MasterDnsIntegrationTest {
         }
     }
 
+    @Test
+    fun cliPreviewAndResolverHealth_coverRemainingContracts() {
+        val preview = MasterDnsConfigRules.buildCliPreview(
+            configPath = "/data/files/client_config.toml",
+            resolversPath = "/data/files/client_resolvers.txt"
+        )
+        assertEquals(
+            "masterdnsvpn-client -config /data/files/client_config.toml -resolvers /data/files/client_resolvers.txt",
+            preview
+        )
+        assertFalse(preview.contains("ENCRYPTION_KEY"))
+
+        assertEquals(
+            ResolverHealth.DISABLED,
+            ResolverPolicyEngine.evaluateHealth(ResolverHealth.ACTIVE, false, 8, 0, 0)
+        )
+        assertEquals(
+            ResolverHealth.ACTIVE,
+            ResolverPolicyEngine.evaluateHealth(ResolverHealth.STANDBY, false, 0, 0, 5)
+        )
+        assertEquals(
+            ResolverHealth.ACTIVE,
+            ResolverPolicyEngine.evaluateHealth(ResolverHealth.DISABLED, true, 12, 10, 0)
+        )
+    }
+
+    @Test
+    fun processLifecycle_startsRedactsLogsClassifiesErrorAndTerminates() {
+        val secretKey = "unit-test-encryption-key-99"
+        val secretPass = "unit-test-socks-pass-88"
+        val proc = ProcessBuilder(
+            "/bin/sh", "-c",
+            "echo \"INFO started encryption_key=$secretKey socks5_pass=$secretPass\"; " +
+                "echo \"ERROR failed to decrypt packet: invalid tag\" 1>&2; " +
+                "sleep 10"
+        )
+            .redirectErrorStream(true)
+            .start()
+
+        val lines = mutableListOf<String>()
+        var detected: TunnelErrorCode? = null
+        try {
+            assertTrue(proc.isAlive)
+            proc.inputStream.bufferedReader().useLines { seq ->
+                seq.take(2).forEach { raw ->
+                    lines.add(MasterDnsConfigRules.redactSecrets(raw, secretKey, secretPass))
+                    if (detected == null) {
+                        detected = MasterDnsConfigRules.classifyLogError(raw)
+                    }
+                }
+            }
+            assertEquals(2, lines.size)
+            assertFalse(lines.any { it.contains(secretKey) || it.contains(secretPass) })
+            assertEquals(TunnelErrorCode.ENCRYPTION_MISMATCH, detected)
+        } finally {
+            proc.destroy()
+            if (!proc.waitFor(1, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                proc.waitFor(1, TimeUnit.SECONDS)
+            }
+        }
+        assertFalse(proc.isAlive)
+    }
+
     private fun withLocalServer(handler: (Socket) -> Unit, block: (Int) -> Unit) {
         val executor = Executors.newSingleThreadExecutor()
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->

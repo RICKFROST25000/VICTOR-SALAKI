@@ -109,6 +109,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     private var reconnectJob: Job? = null
     private var lastTransportType: Int? = null
     private var networkCallbackRegistered = false
+    @Volatile private var suppressNextDisconnectBroadcast = false
 
     private val connectivityManager =
         application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -200,18 +201,23 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 else -> {
                     stopMonitoringLoop()
                     processManager.stop()
-                    _uiState.update {
-                        it.copy(
-                            vpnStatus = VpnStatus.DISCONNECTED,
-                            vpnMessage = message.ifBlank { "VPN disconnected" },
-                            lastErrorCode = null,
-                            clientProcessRunning = false,
-                            connectedSinceMs = null,
-                            trafficTxBytes = 0L,
-                            trafficRxBytes = 0L
-                        )
+                    if (suppressNextDisconnectBroadcast) {
+                        suppressNextDisconnectBroadcast = false
+                        appendLog(LogLevel.INFO, "HEV", message.ifBlank { "HEV tunnel closed after client error" })
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                vpnStatus = VpnStatus.DISCONNECTED,
+                                vpnMessage = message.ifBlank { "VPN disconnected" },
+                                lastErrorCode = null,
+                                clientProcessRunning = false,
+                                connectedSinceMs = null,
+                                trafficTxBytes = 0L,
+                                trafficRxBytes = 0L
+                            )
+                        }
+                        appendLog(LogLevel.INFO, "HEV", message.ifBlank { "VPN disconnected" })
                     }
-                    appendLog(LogLevel.INFO, "HEV", message.ifBlank { "VPN disconnected" })
                 }
             }
             refreshReadiness()
@@ -543,6 +549,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     private fun handleUnexpectedClientExit(exitCode: Int, errorCode: TunnelErrorCode) {
         stopMonitoringLoop()
         val msg = "MasterDnsVPN exited unexpectedly (code=$exitCode, ${errorCode.label}); closing VPN."
+        suppressNextDisconnectBroadcast = true
         HevVpnController.stop(getApplication())
         _uiState.update {
             it.copy(

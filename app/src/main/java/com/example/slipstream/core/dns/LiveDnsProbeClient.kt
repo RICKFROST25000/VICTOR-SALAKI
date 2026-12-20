@@ -26,7 +26,7 @@ data class DnsProbeResult(
 )
 
 /**
- * Sends a real Slipstream-encoded DNS TXT query over UDP to a resolver/server IP:PORT
+ * Sends a real Base32-encoded DNS TXT query over UDP to a resolver/server IP:PORT
  * and decodes the real DNS response using DnsWireCodec.
  */
 object LiveDnsProbeClient {

@@ -171,7 +171,7 @@ fun EngineScreen(
             TelemetryCard {
                 SectionHeader(
                     "Authoritative Pacing Budget",
-                    "Derived from picoquic pacing rate, MTU=$mtu B, and RTT proxy"
+                    "Derived from pacing rate, MTU=$mtu B, and RTT proxy"
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MetricChip(
