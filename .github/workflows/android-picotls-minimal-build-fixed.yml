@@ -15,7 +15,7 @@ on:
       - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - ".github/workflows/android.yml"
+      - ".github/workflows/android-picotls-minimal-build-fixed.yml"
 
 permissions:
   contents: read
@@ -49,10 +49,30 @@ jobs:
             ndk_clang_triple: armv7a-linux-androideabi
     steps:
       # v6.0.3 includes "Fix checkout init for SHA-256 repositories".
+      # Pin ref: main so workflow_dispatch always checks out the complete
+      # Rust workspace even if triggered from another branch.
       - name: Check out repository
         uses: actions/checkout@v6.0.3
         with:
+          ref: main
           fetch-depth: 0
+
+      - name: Diagnose checkout and verify Rust workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "GITHUB_REPOSITORY=${GITHUB_REPOSITORY}"
+          echo "GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME}"
+          echo "GITHUB_REF=${GITHUB_REF}"
+          echo "GITHUB_REF_NAME=${GITHUB_REF_NAME}"
+          echo "GITHUB_SHA=${GITHUB_SHA}"
+          pwd
+          git rev-parse --show-toplevel
+          git rev-parse HEAD
+          ls -la
+          ls -la scripts/
+          test -f Cargo.toml
+          test -f scripts/build_picoquic.sh
 
       # Download Mygod/slipstream-picoquic directly — no .gitmodules
       # dependency. This is the fork the Rust source requires, as evidenced
