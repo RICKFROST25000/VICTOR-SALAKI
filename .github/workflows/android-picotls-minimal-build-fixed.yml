@@ -528,14 +528,21 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android SDK platform and build-tools
         shell: bash
         run: |
           set -euo pipefail
           (yes || true) | sdkmanager --licenses > /dev/null
-          sdkmanager "platform-tools" "platforms;android-36"
+          if [[ ! -d "${ANDROID_HOME}/platforms/android-36" ]]; then
+            sdkmanager "platforms;android-36"
+          fi
+          if [[ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ]]; then
+            sdkmanager "build-tools;36.0.0"
+          fi
 
       - name: Ensure debug keystore exists
         shell: bash
