@@ -486,6 +486,24 @@ jobs:
           fi
           echo "Migration guard passed: no obsolete files, duplicate models, or stale references."
 
+      - name: Generate debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          keystore="${GITHUB_WORKSPACE}/debug.keystore"
+          rm -f "${keystore}"
+          keytool -genkeypair -v \
+            -keystore "${keystore}" \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          test -s "${keystore}"
+          ls -lh "${keystore}"
+
       - name: Run Android unit tests and build debug APK
         shell: bash
         run: |
