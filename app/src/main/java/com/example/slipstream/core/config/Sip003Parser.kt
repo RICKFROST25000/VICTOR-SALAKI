@@ -1,7 +1,7 @@
 package com.example.slipstream.core.config
 
 /**
- * Port of crates/slipstream-core/src/sip003.rs.
+ * Client-side port of crates/slipstream-core/src/sip003.rs.
  * Supports SS_LOCAL_*, SS_REMOTE_*, and SS_PLUGIN_OPTIONS with backslash escapes.
  */
 data class Sip003Option(
@@ -93,19 +93,7 @@ object Sip003Parser {
         return Result.success(options)
     }
 
-    fun splitList(value: String): Result<List<String>> {
-        val entries = mutableListOf<String>()
-        for (raw in value.split(',')) {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) {
-                return Result.failure(IllegalArgumentException("Invalid SS_PLUGIN_OPTIONS list entry (empty value)"))
-            }
-            entries.add(trimmed)
-        }
-        return Result.success(entries)
-    }
-
-    fun fromClientProfile(profile: ClientProfile): Sip003Bundle {
+    fun fromClientProfile(profile: ClientProfile, vpnConfig: LocalVpnConfig): Sip003Bundle {
         val opts = mutableListOf<String>()
         val normalized = SlipstreamConfigRules.normalizeDomain(profile.domain).getOrDefault(profile.domain.trim())
         if (normalized.isNotBlank()) opts.add("domain=${escapeOptionValue(normalized)}")
@@ -125,30 +113,10 @@ object Sip003Parser {
 
         val primary = profile.resolvers.firstOrNull()
         return Sip003Bundle(
-            localHost = profile.tcpListenHost,
-            localPort = profile.tcpListenPort.toString(),
+            localHost = vpnConfig.localTcpHost,
+            localPort = vpnConfig.localTcpPort.toString(),
             remoteHost = primary?.host.orEmpty(),
             remotePort = primary?.port?.toString().orEmpty(),
-            pluginOptions = opts.joinToString(";")
-        )
-    }
-
-    fun fromServerProfile(profile: ServerProfile): Sip003Bundle {
-        val opts = mutableListOf<String>()
-        val cleanDomains = profile.domains.map { it.trim().trimEnd('.') }.filter { it.isNotEmpty() }
-        if (cleanDomains.isNotEmpty()) opts.add("domain=${cleanDomains.joinToString(",")}")
-        if (profile.certPath.isNotBlank()) opts.add("cert=${escapeOptionValue(profile.certPath.trim())}")
-        if (profile.keyPath.isNotBlank()) opts.add("key=${escapeOptionValue(profile.keyPath.trim())}")
-        if (profile.resetSeedPath.isNotBlank()) opts.add("reset-seed=${escapeOptionValue(profile.resetSeedPath.trim())}")
-        if (profile.fallbackAddress.isNotBlank()) opts.add("fallback=${escapeOptionValue(profile.fallbackAddress.trim())}")
-        if (profile.maxConnections != 256) opts.add("max-connections=${profile.maxConnections}")
-
-        val target = SlipstreamConfigRules.parseHostPort(profile.targetAddress, 5201, "target").getOrNull()
-        return Sip003Bundle(
-            localHost = target?.host.orEmpty(),
-            localPort = target?.port?.toString().orEmpty(),
-            remoteHost = profile.dnsListenHost,
-            remotePort = profile.dnsListenPort.toString(),
             pluginOptions = opts.joinToString(";")
         )
     }

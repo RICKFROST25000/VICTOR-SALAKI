@@ -63,11 +63,14 @@ data class ResolverSpec(
     }
 }
 
+/**
+ * Remote VPS / Slipstream DNS-tunnel client profile.
+ * Kept strictly separate from local Android VPN / HEV settings.
+ */
 @Serializable
 data class ClientProfile(
+    val profileName: String = "Primary VPS",
     val domain: String = "tunnel.example.com",
-    val tcpListenHost: String = "127.0.0.1",
-    val tcpListenPort: Int = 10808,
     val resolvers: List<ResolverSpec> = listOf(
         ResolverSpec(
             id = "res-primary",
@@ -83,41 +86,29 @@ data class ClientProfile(
     val certPemContent: String = "",
     val gsoEnabled: Boolean = false,
     val debugPoll: Boolean = false,
-    val debugStreams: Boolean = false,
+    val debugStreams: Boolean = false
+)
+
+/**
+ * Local Android VpnService + HEV SOCKS5 Tunnel settings.
+ * Connects HEV on the device to the local `slipstream-client` loopback listener.
+ */
+@Serializable
+data class LocalVpnConfig(
+    val localTcpHost: String = "127.0.0.1",
+    val localTcpPort: Int = 10808,
     val hevUdpMode: String = "tcp",
+    val remoteSupportsHevUdpOverTcp: Boolean = false,
     val socksUsername: String = "",
     val socksPassword: String = ""
 )
 
-@Serializable
-data class ServerProfile(
-    val domains: List<String> = listOf("tunnel.example.com"),
-    val dnsListenHost: String = "::",
-    val dnsListenPort: Int = 53,
-    val targetAddress: String = "127.0.0.1:5201",
-    val certPath: String = "./cert.pem",
-    val keyPath: String = "./key.pem",
-    val resetSeedPath: String = "./reset-seed",
-    val resetSeedHex: String = "",
-    val maxConnections: Int = 256,
-    val idleTimeoutSeconds: Int = 60,
-    val fallbackAddress: String = "",
-    val debugStreams: Boolean = false,
-    val debugCommands: Boolean = false
-)
-
 /**
- * Port of Slipstream's validation, normalization, MTU calculation, and CLI builders.
+ * Port of Slipstream client validation, normalization, MTU calculation, and CLI builder.
  */
 object SlipstreamConfigRules {
-    const val DEFAULT_CLIENT_TCP_PORT = 5201
     const val HEV_DEFAULT_SOCKS_PORT = 10808
-    const val DEFAULT_SERVER_DNS_PORT = 53
     const val DEFAULT_KEEP_ALIVE_MS = 400
-    const val DEFAULT_SERVER_MTU = 900
-    const val DEFAULT_STREAM_WRITE_BUFFER_BYTES = 8 * 1024 * 1024
-    const val DEFAULT_STREAM_QUEUE_MAX_BYTES = 2 * 1024 * 1024
-    const val DEFAULT_CONN_RESERVE_BYTES = 64 * 1024
     const val CLIENT_ALPN = "picoquic_sample"
     const val CLIENT_SNI = "test.example.com"
 
@@ -230,12 +221,9 @@ object SlipstreamConfigRules {
         return Result.success(port)
     }
 
-    fun validateClientProfile(profile: ClientProfile): List<String> {
+    fun validate(profile: ClientProfile, vpnConfig: LocalVpnConfig): List<String> {
         val errors = mutableListOf<String>()
         normalizeDomain(profile.domain).onFailure { errors.add(it.message ?: "Invalid domain") }
-        if (profile.tcpListenPort !in 1..65535) {
-            errors.add("TCP listen port must be 1..65535")
-        }
         if (profile.resolvers.isEmpty()) {
             errors.add("At least one resolver is required")
         }
@@ -249,22 +237,25 @@ object SlipstreamConfigRules {
         if (profile.keepAliveIntervalMs !in 0..65535) {
             errors.add("Keep-alive interval must be 0..65535 ms")
         }
-        if (profile.hevUdpMode != "tcp" && profile.hevUdpMode != "udp") {
+        if (vpnConfig.localTcpPort !in 1..65535) {
+            errors.add("Local loopback port must be 1..65535")
+        }
+        if (vpnConfig.hevUdpMode != "tcp" && vpnConfig.hevUdpMode != "udp") {
             errors.add("HEV UDP mode must be 'tcp' or 'udp'")
         }
-        if (profile.socksUsername.isNotEmpty() && profile.socksPassword.isEmpty()) {
+        if (vpnConfig.socksUsername.isNotEmpty() && vpnConfig.socksPassword.isEmpty()) {
             errors.add("A SOCKS5 password is required when a username is supplied")
         }
-        if (profile.socksUsername.contains('\n') || profile.socksPassword.contains('\n')) {
+        if (vpnConfig.socksUsername.contains('\n') || vpnConfig.socksPassword.contains('\n')) {
             errors.add("SOCKS5 credentials must not contain line breaks")
         }
         return errors
     }
 
-    fun buildClientCliCommand(profile: ClientProfile): String {
+    fun buildClientCliCommand(profile: ClientProfile, vpnConfig: LocalVpnConfig): String {
         val parts = mutableListOf("slipstream-client")
-        parts.add("--tcp-listen-host ${profile.tcpListenHost.ifBlank { "::" }}")
-        parts.add("--tcp-listen-port ${profile.tcpListenPort}")
+        parts.add("--tcp-listen-host ${vpnConfig.localTcpHost.ifBlank { "127.0.0.1" }}")
+        parts.add("--tcp-listen-port ${vpnConfig.localTcpPort}")
         val normalizedDomain = normalizeDomain(profile.domain).getOrDefault(profile.domain.trim())
         parts.add("--domain $normalizedDomain")
         for (resolver in profile.resolvers) {
@@ -281,33 +272,6 @@ object SlipstreamConfigRules {
         if (profile.gsoEnabled) parts.add("--gso")
         if (profile.debugPoll) parts.add("--debug-poll")
         if (profile.debugStreams) parts.add("--debug-streams")
-        return parts.joinToString(" \\\n  ")
-    }
-
-    fun buildServerCliCommand(profile: ServerProfile): String {
-        val parts = mutableListOf("slipstream-server")
-        parts.add("--dns-listen-host ${profile.dnsListenHost.ifBlank { "::" }}")
-        parts.add("--dns-listen-port ${profile.dnsListenPort}")
-        parts.add("--target-address ${profile.targetAddress.ifBlank { "127.0.0.1:5201" }}")
-        for (d in profile.domains.filter { it.isNotBlank() }) {
-            parts.add("--domain ${d.trim().trimEnd('.')}")
-        }
-        parts.add("--cert ${profile.certPath.ifBlank { "./cert.pem" }}")
-        parts.add("--key ${profile.keyPath.ifBlank { "./key.pem" }}")
-        if (profile.resetSeedPath.isNotBlank()) {
-            parts.add("--reset-seed ${profile.resetSeedPath.trim()}")
-        }
-        if (profile.maxConnections != 256) {
-            parts.add("--max-connections ${profile.maxConnections}")
-        }
-        if (profile.idleTimeoutSeconds != 60) {
-            parts.add("--idle-timeout-seconds ${profile.idleTimeoutSeconds}")
-        }
-        if (profile.fallbackAddress.isNotBlank()) {
-            parts.add("--fallback ${profile.fallbackAddress.trim()}")
-        }
-        if (profile.debugStreams) parts.add("--debug-streams")
-        if (profile.debugCommands) parts.add("--debug-commands")
         return parts.joinToString(" \\\n  ")
     }
 }

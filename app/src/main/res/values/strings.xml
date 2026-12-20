@@ -9,6 +9,7 @@
     <string name="nav_codec">Codec</string>
     <string name="nav_engine">Engine</string>
     <string name="action_connect_vpn">Connect VPN</string>
+    <string name="action_reconnect_vpn">Reconnect</string>
     <string name="action_disconnect_vpn">Disconnect VPN</string>
     <string name="action_refresh_checks">Recheck Runtime</string>
     <string name="action_copy">Copy</string>
@@ -17,9 +18,8 @@
     <string name="action_run_vectors">Verify Vectors</string>
     <string name="action_send_probe">Send UDP Probe</string>
     <string name="action_pick_cert">Import PEM</string>
-    <string name="action_generate_seed">Generate Seed</string>
-    <string name="udp_warning_title">UDP-over-TCP Requirement</string>
-    <string name="udp_warning_body">HEV udp: tcp mode requires a remote SOCKS5 server that supports HEV UDP-over-TCP relay. Standard UDP ASSOCIATE servers only carry TCP streams reliably through Slipstream.</string>
-    <string name="native_missing_title">Native libraries pending build</string>
-    <string name="native_missing_body">libhev-socks5-tunnel.so is not packaged in this debug build yet. Build arm64-v8a and armeabi-v7a libraries via the HEV GitHub Actions workflow and place them in app/src/main/jniLibs/ to activate full-device VPN forwarding.</string>
+    <string name="udp_warning_title">TCP-Only Unless VPS Supports UDP Relay</string>
+    <string name="udp_warning_body">Slipstream forwards raw TCP streams only. UDP traffic via HEV requires a remote SOCKS5 server on your VPS that supports HEV UDP-over-TCP relay.</string>
+    <string name="native_missing_title">Client native binaries pending build</string>
+    <string name="native_missing_body">This client-only app packages libslipstream-client.so and libhev-socks5-tunnel.so (arm64-v8a, armeabi-v7a) — never libslipstream-server.so. Build both via the GitHub Actions workflows and place them in app/src/main/jniLibs/ to enable full-device VPN forwarding.</string>
 </resources>

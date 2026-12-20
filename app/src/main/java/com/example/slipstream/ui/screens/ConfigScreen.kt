@@ -19,7 +19,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -58,11 +57,14 @@ import com.example.slipstream.ui.components.CompactOutlineAction
 import com.example.slipstream.ui.components.SectionHeader
 import com.example.slipstream.ui.components.StatusPill
 import com.example.slipstream.ui.components.TelemetryCard
+import com.example.slipstream.ui.theme.AmberPacing
 import com.example.slipstream.ui.theme.BorderSubtle
 import com.example.slipstream.ui.theme.EmeraldLink
 import com.example.slipstream.ui.theme.JetBrainsMonoFamily
 import com.example.slipstream.ui.theme.SignalCyan
 import com.example.slipstream.ui.theme.SignalRose
+import com.example.slipstream.vpn.HevConfigWriter
+import com.example.slipstream.vpn.HevVpnConfig
 
 @Composable
 fun ConfigScreen(
@@ -71,7 +73,7 @@ fun ConfigScreen(
     modifier: Modifier = Modifier
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val tabs = listOf("Client", "Server", "SIP003")
+    val tabs = listOf("VPS Client", "Local VPN", "SIP003")
 
     Column(
         modifier = modifier
@@ -86,28 +88,29 @@ fun ConfigScreen(
                     selected = selectedTab == index,
                     onClick = { selectedTab = index },
                     shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
-                    modifier = Modifier.testTag("config_tab_${title.lowercase()}")
+                    modifier = Modifier.testTag("config_tab_${index}")
                 ) {
-                    Text(title)
+                    Text(title, maxLines = 1)
                 }
             }
         }
 
         when (selectedTab) {
-            0 -> ClientConfigTab(state = state, viewModel = viewModel, modifier = Modifier.weight(1f))
-            1 -> ServerConfigTab(state = state, viewModel = viewModel, modifier = Modifier.weight(1f))
+            0 -> VpsClientConfigTab(state = state, viewModel = viewModel, modifier = Modifier.weight(1f))
+            1 -> LocalVpnConfigTab(state = state, viewModel = viewModel, modifier = Modifier.weight(1f))
             else -> Sip003ConfigTab(state = state, viewModel = viewModel, modifier = Modifier.weight(1f))
         }
     }
 }
 
 @Composable
-private fun ClientConfigTab(
+private fun VpsClientConfigTab(
     state: MainUiState,
     viewModel: AppStateViewModel,
     modifier: Modifier = Modifier
 ) {
     val profile = state.clientProfile
+    val vpnConfig = state.localVpnConfig
     var newResolverText by rememberSaveable { mutableStateOf("") }
     var newResolverMode by rememberSaveable { mutableStateOf(ResolverMode.RECURSIVE) }
     var resolverError by remember { mutableStateOf<String?>(null) }
@@ -117,7 +120,9 @@ private fun ClientConfigTab(
         if (uri != null) viewModel.importCertFromUri(uri)
     }
 
-    val cliPreview = remember(profile) { SlipstreamConfigRules.buildClientCliCommand(profile) }
+    val cliPreview = remember(profile, vpnConfig) {
+        SlipstreamConfigRules.buildClientCliCommand(profile, vpnConfig)
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -125,7 +130,19 @@ private fun ClientConfigTab(
     ) {
         item {
             TelemetryCard {
-                SectionHeader("Tunnel Endpoint", "Client MTU updates live from domain length")
+                SectionHeader(
+                    "Remote VPS Tunnel Profile",
+                    "DNS-tunnel endpoint connecting to your remote Slipstream server"
+                )
+                OutlinedTextField(
+                    value = profile.profileName,
+                    onValueChange = { raw -> viewModel.updateClientProfile { it.copy(profileName = raw) } },
+                    label = { Text("Profile Name") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("profile_name_input")
+                )
                 OutlinedTextField(
                     value = profile.domain,
                     onValueChange = { raw -> viewModel.updateClientProfile { it.copy(domain = raw) } },
@@ -139,31 +156,6 @@ private fun ClientConfigTab(
                         .fillMaxWidth()
                         .testTag("domain_input")
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedTextField(
-                        value = profile.tcpListenHost,
-                        onValueChange = { raw -> viewModel.updateClientProfile { it.copy(tcpListenHost = raw) } },
-                        label = { Text("Listen Host") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1.3f)
-                    )
-                    OutlinedTextField(
-                        value = profile.tcpListenPort.toString(),
-                        onValueChange = { raw ->
-                            val port = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-                            viewModel.updateClientProfile { it.copy(tcpListenPort = port.coerceAtMost(65535)) }
-                        },
-                        label = { Text("Port") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(0.7f)
-                    )
-                }
-
                 OutlinedTextField(
                     value = profile.keepAliveIntervalMs.toString(),
                     onValueChange = { raw ->
@@ -204,7 +196,11 @@ private fun ClientConfigTab(
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
                                 )
                                 Text(
-                                    text = if (res.mode == ResolverMode.AUTHORITATIVE) "Authoritative (pacing · default bbr)" else "Recursive (default dcubic)",
+                                    text = if (res.mode == ResolverMode.AUTHORITATIVE) {
+                                        "Authoritative (pacing · default bbr)"
+                                    } else {
+                                        "Recursive (default dcubic)"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (res.mode == ResolverMode.AUTHORITATIVE) EmeraldLink else SignalCyan
                                 )
@@ -288,6 +284,11 @@ private fun ClientConfigTab(
                     }
                 }
                 ToggleRow(
+                    title = "Enable GSO (--gso)",
+                    checked = profile.gsoEnabled,
+                    onCheckedChange = { checked -> viewModel.updateClientProfile { it.copy(gsoEnabled = checked) } }
+                )
+                ToggleRow(
                     title = "Authoritative pacing metrics (--debug-poll)",
                     checked = profile.debugPoll,
                     onCheckedChange = { checked -> viewModel.updateClientProfile { it.copy(debugPoll = checked) } }
@@ -323,7 +324,7 @@ private fun ClientConfigTab(
                 OutlinedTextField(
                     value = profile.certPemContent,
                     onValueChange = { viewModel.inspectCertPem(it) },
-                    label = { Text("Paste PEM certificate") },
+                    label = { Text("Paste remote VPS leaf PEM certificate") },
                     minLines = 3,
                     maxLines = 6,
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
@@ -352,7 +353,11 @@ private fun ClientConfigTab(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(Icons.Filled.FileOpen, contentDescription = null, tint = EmeraldLink, modifier = Modifier.size(16.dp))
-                                Text("Valid Leaf Certificate (${info.algorithm}, ${info.derSizeBytes}B DER)", style = MaterialTheme.typography.labelLarge, color = EmeraldLink)
+                                Text(
+                                    "Valid Leaf Certificate (${info.algorithm}, ${info.derSizeBytes}B DER)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = EmeraldLink
+                                )
                             }
                             Text("Subject: ${info.subject}", style = MaterialTheme.typography.bodySmall)
                             Text("Valid: ${info.notBefore} → ${info.notAfter}", style = MaterialTheme.typography.bodySmall)
@@ -367,40 +372,6 @@ private fun ClientConfigTab(
             }
         }
 
-        // HEV SOCKS5 Options
-        item {
-            TelemetryCard {
-                SectionHeader("HEV SOCKS5 Tunnel", "Passed to libhev-socks5-tunnel on VPN start")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = profile.hevUdpMode == "tcp",
-                        onClick = { viewModel.updateClientProfile { it.copy(hevUdpMode = "tcp") } },
-                        label = { Text("UDP over TCP") }
-                    )
-                    FilterChip(
-                        selected = profile.hevUdpMode == "udp",
-                        onClick = { viewModel.updateClientProfile { it.copy(hevUdpMode = "udp") } },
-                        label = { Text("UDP native") }
-                    )
-                }
-                OutlinedTextField(
-                    value = profile.socksUsername,
-                    onValueChange = { raw -> viewModel.updateClientProfile { it.copy(socksUsername = raw) } },
-                    label = { Text("SOCKS5 Username (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = profile.socksPassword,
-                    onValueChange = { raw -> viewModel.updateClientProfile { it.copy(socksPassword = raw) } },
-                    label = { Text("SOCKS5 Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-
         item {
             CodeBlock(title = "slipstream-client CLI", text = cliPreview)
         }
@@ -410,15 +381,24 @@ private fun ClientConfigTab(
 }
 
 @Composable
-private fun ServerConfigTab(
+private fun LocalVpnConfigTab(
     state: MainUiState,
     viewModel: AppStateViewModel,
     modifier: Modifier = Modifier
 ) {
-    val profile = state.serverProfile
-    var newDomain by rememberSaveable { mutableStateOf("") }
-    var domainError by remember { mutableStateOf<String?>(null) }
-    val cliPreview = remember(profile) { SlipstreamConfigRules.buildServerCliCommand(profile) }
+    val vpnConfig = state.localVpnConfig
+    val hevYaml = remember(vpnConfig) {
+        runCatching {
+            HevConfigWriter.buildYaml(
+                HevVpnConfig(
+                    localSocksPort = vpnConfig.localTcpPort,
+                    username = vpnConfig.socksUsername,
+                    password = vpnConfig.socksPassword,
+                    udpMode = vpnConfig.hevUdpMode
+                )
+            )
+        }.getOrElse { "# Validation error: ${it.message}" }
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -426,143 +406,129 @@ private fun ServerConfigTab(
     ) {
         item {
             TelemetryCard {
-                SectionHeader("Authoritative Domains", "Longest matching suffix wins on multi-domain servers")
-                profile.domains.forEach { d ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = d,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
-                        )
-                        IconButton(onClick = { viewModel.removeServerDomain(d) }) {
-                            Icon(Icons.Filled.Delete, contentDescription = "Remove domain", modifier = Modifier.size(18.dp), tint = SignalRose)
-                        }
-                    }
-                }
+                SectionHeader(
+                    "Local Loopback Bridge",
+                    "HEV connects locally to slipstream-client's raw TCP forwarder"
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedTextField(
-                        value = newDomain,
-                        onValueChange = {
-                            newDomain = it
-                            domainError = null
-                        },
-                        label = { Text("Add domain") },
-                        isError = domainError != null,
+                        value = vpnConfig.localTcpHost,
+                        onValueChange = { raw -> viewModel.updateLocalVpnConfig { it.copy(localTcpHost = raw) } },
+                        label = { Text("Loopback Host") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(onClick = {
-                        val err = viewModel.addServerDomain(newDomain)
-                        domainError = err
-                        if (err == null) newDomain = ""
-                    }) {
-                        Text("Add")
-                    }
-                }
-            }
-        }
-
-        item {
-            TelemetryCard {
-                SectionHeader("Listeners & Limits", "Server QUIC MTU fixed at 900B")
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = profile.dnsListenHost,
-                        onValueChange = { raw -> viewModel.updateServerProfile { it.copy(dnsListenHost = raw) } },
-                        label = { Text("DNS Host") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1.3f)
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .testTag("local_host_input")
                     )
                     OutlinedTextField(
-                        value = profile.dnsListenPort.toString(),
+                        value = vpnConfig.localTcpPort.toString(),
                         onValueChange = { raw ->
                             val port = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-                            viewModel.updateServerProfile { it.copy(dnsListenPort = port.coerceAtMost(65535)) }
+                            viewModel.updateLocalVpnConfig { it.copy(localTcpPort = port.coerceAtMost(65535)) }
                         },
                         label = { Text("Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
-                        modifier = Modifier.weight(0.7f)
+                        modifier = Modifier
+                            .weight(0.7f)
+                            .testTag("local_port_input")
                     )
                 }
-                OutlinedTextField(
-                    value = profile.targetAddress,
-                    onValueChange = { raw -> viewModel.updateServerProfile { it.copy(targetAddress = raw) } },
-                    label = { Text("Target Address (--target-address)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                Text(
+                    text = "Slipstream listens strictly on loopback (127.0.0.1) and forwards raw TCP bytes to your remote VPS SOCKS5 service.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                OutlinedTextField(
-                    value = profile.fallbackAddress,
-                    onValueChange = { raw -> viewModel.updateServerProfile { it.copy(fallbackAddress = raw) } },
-                    label = { Text("UDP Fallback (optional --fallback)") },
-                    placeholder = { Text("127.0.0.1:443") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = profile.maxConnections.toString(),
-                        onValueChange = { raw ->
-                            val count = raw.filter { it.isDigit() }.toIntOrNull() ?: 1
-                            viewModel.updateServerProfile { it.copy(maxConnections = count.coerceAtLeast(1)) }
-                        },
-                        label = { Text("Max Conns") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = profile.idleTimeoutSeconds.toString(),
-                        onValueChange = { raw ->
-                            val sec = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-                            viewModel.updateServerProfile { it.copy(idleTimeoutSeconds = sec) }
-                        },
-                        label = { Text("Idle Timeout (s)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
             }
         }
 
         item {
             TelemetryCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SectionHeader(
-                        "Stateless Reset Seed",
-                        "32 hex chars (16 bytes) via SecureRandom",
-                        modifier = Modifier.weight(1f)
+                SectionHeader(
+                    "HEV SOCKS5 Tunnel Settings",
+                    "Written to hev-socks5-tunnel.yaml (0600) when Android VpnService starts"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = vpnConfig.hevUdpMode == "tcp",
+                        onClick = { viewModel.updateLocalVpnConfig { it.copy(hevUdpMode = "tcp") } },
+                        label = { Text("UDP over TCP") },
+                        modifier = Modifier.testTag("udp_mode_tcp_chip")
                     )
-                    Button(
-                        onClick = { viewModel.generateResetSeedHex() },
-                        modifier = Modifier.testTag("generate_reset_seed_button")
+                    FilterChip(
+                        selected = vpnConfig.hevUdpMode == "udp",
+                        onClick = { viewModel.updateLocalVpnConfig { it.copy(hevUdpMode = "udp") } },
+                        label = { Text("UDP native") },
+                        modifier = Modifier.testTag("udp_mode_udp_chip")
+                    )
+                }
+
+                ToggleRow(
+                    title = "Remote SOCKS5 supports HEV UDP-over-TCP",
+                    checked = vpnConfig.remoteSupportsHevUdpOverTcp,
+                    onCheckedChange = { checked ->
+                        viewModel.updateLocalVpnConfig { it.copy(remoteSupportsHevUdpOverTcp = checked) }
+                    }
+                )
+
+                if (!vpnConfig.remoteSupportsHevUdpOverTcp || vpnConfig.hevUdpMode == "udp") {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = AmberPacing.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, AmberPacing.copy(alpha = 0.35f))
                     ) {
-                        Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.size(6.dp))
-                        Text("Generate")
+                        Text(
+                            text = if (vpnConfig.hevUdpMode == "udp") {
+                                "Native UDP relay is not carried by Slipstream's TCP-only tunnel. Use udp: 'tcp' with a HEV-compatible SOCKS5 server on your VPS for UDP."
+                            } else {
+                                "Leave unchecked if your remote VPS SOCKS5 service only handles TCP or standard UDP ASSOCIATE. Only TCP traffic is guaranteed."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmberPacing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp)
+                        )
                     }
                 }
-                if (profile.resetSeedHex.isNotBlank()) {
-                    CodeBlock(title = "reset-seed", text = profile.resetSeedHex)
-                }
+
+                OutlinedTextField(
+                    value = vpnConfig.socksUsername,
+                    onValueChange = { raw -> viewModel.updateLocalVpnConfig { it.copy(socksUsername = raw) } },
+                    label = { Text("Remote SOCKS5 Username (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = vpnConfig.socksPassword,
+                    onValueChange = { raw -> viewModel.updateLocalVpnConfig { it.copy(socksPassword = raw) } },
+                    label = { Text("Remote SOCKS5 Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
         item {
-            CodeBlock(title = "slipstream-server CLI", text = cliPreview)
+            TelemetryCard(borderColor = SignalCyan.copy(alpha = 0.30f)) {
+                SectionHeader(
+                    "Remote VPS Prerequisite",
+                    "Not bundled inside this Android client app"
+                )
+                Text(
+                    text = "Run slipstream-server and your SOCKS5 service on your remote VPS. Point slipstream-server's --target-address at your VPS SOCKS5 listener so this Android client can tunnel device traffic end-to-end.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        item {
+            CodeBlock(title = "hev-socks5-tunnel.yaml", text = hevYaml)
         }
 
         item { Spacer(modifier = Modifier.height(12.dp)) }
@@ -575,8 +541,9 @@ private fun Sip003ConfigTab(
     viewModel: AppStateViewModel,
     modifier: Modifier = Modifier
 ) {
-    val clientEnv = remember(state.clientProfile) { Sip003Parser.fromClientProfile(state.clientProfile).toEnvText() }
-    val serverEnv = remember(state.serverProfile) { Sip003Parser.fromServerProfile(state.serverProfile).toEnvText() }
+    val clientEnv = remember(state.clientProfile, state.localVpnConfig) {
+        Sip003Parser.fromClientProfile(state.clientProfile, state.localVpnConfig).toEnvText()
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -585,12 +552,11 @@ private fun Sip003ConfigTab(
         item {
             TelemetryCard {
                 SectionHeader(
-                    "SS_PLUGIN_OPTIONS Parser",
+                    "Client SS_PLUGIN_OPTIONS Parser",
                     "Supports key=value;key=value with \\;, \\=, \\\\ escapes and bare authoritative"
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CompactOutlineAction("Load Client", onClick = { viewModel.syncSip003FromClient() })
-                    CompactOutlineAction("Load Server", onClick = { viewModel.syncSip003FromServer() })
                 }
                 OutlinedTextField(
                     value = state.sip003Input,
@@ -624,7 +590,6 @@ private fun Sip003ConfigTab(
         }
 
         item { CodeBlock(title = "Client SIP003 Env", text = clientEnv) }
-        item { CodeBlock(title = "Server SIP003 Env", text = serverEnv) }
         item { Spacer(modifier = Modifier.height(12.dp)) }
     }
 }

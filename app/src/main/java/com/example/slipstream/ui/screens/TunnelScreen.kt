@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -43,9 +44,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,6 +82,8 @@ import com.example.slipstream.ui.theme.SignalCyan
 import com.example.slipstream.ui.theme.SignalRose
 import com.example.slipstream.vpn.HevConfigWriter
 import com.example.slipstream.vpn.HevVpnConfig
+import kotlinx.coroutines.delay
+import java.util.Locale
 
 @Composable
 fun TunnelScreen(
@@ -92,29 +99,46 @@ fun TunnelScreen(
     var showNativeDetails by rememberSaveable { mutableStateOf(false) }
 
     val profile = state.clientProfile
+    val vpnConfig = state.localVpnConfig
+    val readiness = state.readiness
+    val isStarting = state.vpnStatus == VpnStatus.STARTING_CLIENT || state.vpnStatus == VpnStatus.STARTING_VPN
+
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(state.vpnStatus, state.connectedSinceMs) {
+        if (state.vpnStatus == VpnStatus.CONNECTED && state.connectedSinceMs != null) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(1000L)
+            }
+        }
+    }
+
     val statusAccent = when (state.vpnStatus) {
         VpnStatus.CONNECTED -> EmeraldLink
-        VpnStatus.CONNECTING -> SignalCyan
+        VpnStatus.STARTING_CLIENT, VpnStatus.STARTING_VPN -> SignalCyan
         VpnStatus.ERROR -> SignalRose
-        VpnStatus.DISCONNECTED -> if (state.readiness?.allReady == true) SignalCyan else AmberPacing
+        VpnStatus.DISCONNECTED -> if (readiness?.canStartEndToEnd == true) SignalCyan else AmberPacing
     }
     val statusLabel = when (state.vpnStatus) {
         VpnStatus.CONNECTED -> "TUNNEL ACTIVE"
-        VpnStatus.CONNECTING -> "STARTING"
-        VpnStatus.ERROR -> "ATTENTION"
-        VpnStatus.DISCONNECTED -> if (state.readiness?.allReady == true) "READY" else "SETUP NEEDED"
+        VpnStatus.STARTING_CLIENT -> "STARTING CLIENT"
+        VpnStatus.STARTING_VPN -> "STARTING VPN"
+        VpnStatus.ERROR -> "ERROR"
+        VpnStatus.DISCONNECTED -> if (readiness?.canStartEndToEnd == true) "READY" else "SETUP NEEDED"
     }
 
-    val hevYaml = runCatching {
-        HevConfigWriter.buildYaml(
-            HevVpnConfig(
-                localSocksPort = profile.tcpListenPort,
-                username = profile.socksUsername,
-                password = profile.socksPassword,
-                udpMode = profile.hevUdpMode
+    val hevYaml = remember(vpnConfig) {
+        runCatching {
+            HevConfigWriter.buildYaml(
+                HevVpnConfig(
+                    localSocksPort = vpnConfig.localTcpPort,
+                    username = vpnConfig.socksUsername,
+                    password = vpnConfig.socksPassword,
+                    udpMode = vpnConfig.hevUdpMode
+                )
             )
-        )
-    }.getOrElse { "# Config validation error: ${it.message}" }
+        }.getOrElse { "# Config validation error: ${it.message}" }
+    }
 
     LazyColumn(
         modifier = modifier
@@ -124,7 +148,7 @@ fun TunnelScreen(
     ) {
         item { Spacer(modifier = Modifier.height(4.dp)) }
 
-        // Hero Banner with generated artwork and animated signal pulse ring
+        // Hero Banner with client-only tunnel controls
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -147,7 +171,7 @@ fun TunnelScreen(
                                 Brush.verticalGradient(
                                     colors = listOf(
                                         ObsidianBg.copy(alpha = 0.65f),
-                                        ObsidianBg.copy(alpha = 0.90f)
+                                        ObsidianBg.copy(alpha = 0.92f)
                                     )
                                 )
                             )
@@ -165,7 +189,7 @@ fun TunnelScreen(
                         ) {
                             StatusPill(label = statusLabel, accent = statusAccent)
                             Text(
-                                text = "ALPN ${SlipstreamConfigRules.CLIENT_ALPN}",
+                                text = "CLIENT · ALPN ${SlipstreamConfigRules.CLIENT_ALPN}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -178,27 +202,30 @@ fun TunnelScreen(
                         ) {
                             SignalPulseOrb(
                                 accent = statusAccent,
-                                active = state.vpnStatus == VpnStatus.CONNECTED ||
-                                    state.vpnStatus == VpnStatus.CONNECTING
+                                active = state.vpnStatus == VpnStatus.CONNECTED || isStarting
                             )
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "HEV + Slipstream",
+                                    text = profile.profileName.ifBlank { "Slipstream Client" },
                                     style = MaterialTheme.typography.headlineSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = profile.domain.ifBlank { "No domain configured" },
+                                    text = profile.domain.ifBlank { "No VPS domain configured" },
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
                                     color = SignalCyan
                                 )
                                 Text(
                                     text = state.vpnMessage,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (state.vpnStatus == VpnStatus.ERROR) {
+                                        SignalRose
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
                         }
@@ -207,33 +234,73 @@ fun TunnelScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            if (state.vpnStatus == VpnStatus.CONNECTED) {
-                                Button(
-                                    onClick = onDisconnectClick,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("disconnect_vpn_button"),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = SignalRose,
-                                        contentColor = ObsidianBg
-                                    )
-                                ) {
-                                    Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.size(8.dp))
-                                    Text(stringResource(R.string.action_disconnect_vpn))
+                            when {
+                                state.vpnStatus == VpnStatus.CONNECTED -> {
+                                    Button(
+                                        onClick = onDisconnectClick,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("disconnect_vpn_button"),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = SignalRose,
+                                            contentColor = ObsidianBg
+                                        )
+                                    ) {
+                                        Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.size(8.dp))
+                                        Text(stringResource(R.string.action_disconnect_vpn))
+                                    }
                                 }
-                            } else {
-                                Button(
-                                    onClick = onConnectClick,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("connect_vpn_button")
-                                ) {
-                                    Icon(Icons.Filled.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.size(8.dp))
-                                    Text(stringResource(R.string.action_connect_vpn))
+                                isStarting -> {
+                                    Button(
+                                        onClick = {},
+                                        enabled = false,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("connecting_vpn_button")
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = SignalCyan
+                                        )
+                                        Spacer(Modifier.size(8.dp))
+                                        Text(
+                                            if (state.vpnStatus == VpnStatus.STARTING_CLIENT) {
+                                                "Starting Client..."
+                                            } else {
+                                                "Starting VPN..."
+                                            }
+                                        )
+                                    }
+                                }
+                                state.vpnStatus == VpnStatus.ERROR -> {
+                                    Button(
+                                        onClick = onConnectClick,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("reconnect_vpn_button")
+                                    ) {
+                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.size(8.dp))
+                                        Text(stringResource(R.string.action_reconnect_vpn))
+                                    }
+                                }
+                                else -> {
+                                    Button(
+                                        onClick = onConnectClick,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("connect_vpn_button")
+                                    ) {
+                                        Icon(Icons.Filled.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.size(8.dp))
+                                        Text(stringResource(R.string.action_connect_vpn))
+                                    }
                                 }
                             }
                         }
@@ -255,8 +322,8 @@ fun TunnelScreen(
                     modifier = Modifier.weight(1f)
                 )
                 MetricChip(
-                    label = "LOCAL SOCKS",
-                    value = ":${profile.tcpListenPort}",
+                    label = "LOOPBACK TCP",
+                    value = ":${vpnConfig.localTcpPort}",
                     accent = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
                 )
@@ -267,16 +334,49 @@ fun TunnelScreen(
                     accent = if (vec != null && vec.failed == 0) EmeraldLink else AmberPacing,
                     modifier = Modifier
                         .weight(1f)
+                        .minimumInteractiveComponentSize()
                         .clickable { onOpenCodecTab() }
                 )
             }
         }
 
-        // Runtime Readiness Checklist (Honest hardware/JNI checks)
+        // Live Traffic & Uptime Monitoring (shown when connected or traffic recorded)
+        if (state.vpnStatus == VpnStatus.CONNECTED || state.trafficTxBytes > 0L || state.trafficRxBytes > 0L) {
+            item {
+                val uptimeText = state.connectedSinceMs?.let { start ->
+                    formatDuration(((nowMs - start).coerceAtLeast(0L)) / 1000L)
+                } ?: "—"
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MetricChip(
+                        label = "TX SENT",
+                        value = formatBytes(state.trafficTxBytes),
+                        accent = SignalCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "RX RECV",
+                        value = formatBytes(state.trafficRxBytes),
+                        accent = EmeraldLink,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "UPTIME",
+                        value = uptimeText,
+                        accent = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // Runtime Readiness Checklist (honest native binary, process, JNI, and VPN checks)
         item {
-            val readiness = state.readiness
+            val missingNative = readiness?.canStartEndToEnd == false
             TelemetryCard(
-                borderColor = if (readiness?.hevLibraryLoaded == false) AmberPacing.copy(alpha = 0.45f) else BorderSubtle
+                borderColor = if (missingNative) AmberPacing.copy(alpha = 0.45f) else BorderSubtle
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -288,12 +388,12 @@ fun TunnelScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = if (readiness?.allReady == true) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                            imageVector = if (readiness?.canStartEndToEnd == true) Icons.Filled.CheckCircle else Icons.Filled.Warning,
                             contentDescription = null,
-                            tint = if (readiness?.allReady == true) EmeraldLink else AmberPacing,
+                            tint = if (readiness?.canStartEndToEnd == true) EmeraldLink else AmberPacing,
                             modifier = Modifier.size(20.dp)
                         )
-                        Text("Runtime Readiness", style = MaterialTheme.typography.titleMedium)
+                        Text("Client Runtime Readiness", style = MaterialTheme.typography.titleMedium)
                     }
                     IconButton(
                         onClick = onRefreshReadiness,
@@ -312,31 +412,52 @@ fun TunnelScreen(
                     }
                 }
 
+                val clientBinOk = readiness?.slipstreamBinaryPresent == true &&
+                    readiness.slipstreamBinaryExecutable
+                val clientBinSubtitle = when {
+                    readiness?.slipstreamProcessRunning == true -> "Running on ${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort}"
+                    clientBinOk -> "Executable ready (${readiness?.slipstreamBinaryPath?.substringAfterLast('/') ?: "libslipstream-client.so"})"
+                    readiness?.slipstreamBinaryPresent == true -> "Present, but not executable (check useLegacyPackaging)"
+                    else -> "Missing libslipstream-client.so (client-only binary)"
+                }
+                ReadinessRow(
+                    title = "Slipstream client executable",
+                    subtitle = clientBinSubtitle,
+                    ok = clientBinOk || readiness?.slipstreamProcessRunning == true
+                )
+
                 ReadinessRow(
                     title = "HEV native library",
-                    subtitle = if (readiness?.hevLibraryLoaded == true) "Loaded (hev.htproxy.TProxyService)" else "Missing libhev-socks5-tunnel.so",
+                    subtitle = if (readiness?.hevLibraryLoaded == true) {
+                        "Loaded (hev.htproxy.TProxyService)"
+                    } else {
+                        "Missing libhev-socks5-tunnel.so"
+                    },
                     ok = readiness?.hevLibraryLoaded == true
                 )
+
                 ReadinessRow(
-                    title = "Local Slipstream listener",
+                    title = "Local TCP loopback endpoint",
                     subtitle = if (readiness?.localListenerReachable == true) {
-                        "Listening on 127.0.0.1:${profile.tcpListenPort}"
+                        "Listening on ${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort}"
                     } else {
-                        "No process on 127.0.0.1:${profile.tcpListenPort}"
+                        "Starts automatically on Connect (${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort})"
                     },
                     ok = readiness?.localListenerReachable == true
                 )
+
                 ReadinessRow(
                     title = "Android VpnService consent",
                     subtitle = if (readiness?.vpnPermissionGranted == true) "Granted" else "Will prompt on Connect",
                     ok = readiness?.vpnPermissionGranted == true
                 )
 
-                if (readiness?.hevLibraryLoaded == false) {
+                if (missingNative) {
                     HorizontalDivider(color = BorderSubtle)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clip(MaterialTheme.shapes.small)
                             .clickable { showNativeDetails = !showNativeDetails }
                             .padding(vertical = 4.dp),
@@ -365,7 +486,7 @@ fun TunnelScreen(
             }
         }
 
-        // Active Profile & Resolvers Summary
+        // Active Remote VPS Client Profile Summary
         item {
             TelemetryCard {
                 Row(
@@ -378,18 +499,23 @@ fun TunnelScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Filled.Dns, contentDescription = null, tint = SignalCyan, modifier = Modifier.size(19.dp))
-                        Text("Routing Profile", style = MaterialTheme.typography.titleMedium)
+                        Text("VPS Client Profile", style = MaterialTheme.typography.titleMedium)
                     }
-                    Text(
-                        text = "Edit",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = SignalCyan,
+                    Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(MaterialTheme.shapes.small)
                             .clickable { onOpenConfigTab() }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                            .testTag("edit_profile_link")
-                    )
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("edit_profile_link"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Edit",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = SignalCyan
+                        )
+                    }
                 }
 
                 profile.resolvers.forEachIndexed { idx, res ->
@@ -466,22 +592,23 @@ fun TunnelScreen(
             }
         }
 
-        // HEV YAML Config Preview
+        // Local HEV TUN Configuration Preview
         item {
             TelemetryCard {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clip(MaterialTheme.shapes.small)
                         .clickable { showYamlPreview = !showYamlPreview }
                         .padding(vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text("HEV TUN Configuration", style = MaterialTheme.typography.titleMedium)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Local HEV TUN Config", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "tun0 · MTU 1500 · udp='${profile.hevUdpMode}' · excludes self UID",
+                            text = "tun0 · MTU 1500 · ${vpnConfig.localTcpHost}:${vpnConfig.localTcpPort} · excludes self UID",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -498,19 +625,31 @@ fun TunnelScreen(
             }
         }
 
-        // UDP-over-TCP requirement note from README-HEV-INTEGRATION.md
+        // Honest UDP-over-TCP Capability Card
         item {
+            val udpConfirmed = vpnConfig.hevUdpMode == "tcp" && vpnConfig.remoteSupportsHevUdpOverTcp
+            val accent = if (udpConfirmed) SignalCyan else AmberPacing
+            val title = when {
+                udpConfirmed -> "UDP-over-TCP Enabled (VPS Confirmed)"
+                vpnConfig.hevUdpMode == "udp" -> "Native UDP Mode Not Supported Over Slipstream"
+                else -> stringResource(R.string.udp_warning_title)
+            }
+            val body = when {
+                udpConfirmed -> "HEV is configured with udp: 'tcp' and you confirmed your remote VPS SOCKS5 service supports HEV UDP-over-TCP relay."
+                vpnConfig.hevUdpMode == "udp" -> "Slipstream carries TCP streams only. Switch Local VPN to udp: 'tcp' with a HEV-compatible VPS SOCKS5 relay, or expect TCP-only traffic."
+                else -> stringResource(R.string.udp_warning_body)
+            }
             TelemetryCard(
-                borderColor = AmberPacing.copy(alpha = 0.30f),
-                containerColor = Color(0xFF1A160D)
+                borderColor = accent.copy(alpha = 0.35f),
+                containerColor = accent.copy(alpha = 0.08f)
             ) {
                 Text(
-                    text = stringResource(R.string.udp_warning_title),
+                    text = title,
                     style = MaterialTheme.typography.titleSmall,
-                    color = AmberPacing
+                    color = accent
                 )
                 Text(
-                    text = stringResource(R.string.udp_warning_body),
+                    text = body,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -587,4 +726,20 @@ private fun SignalPulseOrb(accent: Color, active: Boolean) {
             modifier = Modifier.size(26.dp)
         )
     }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+    return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+}
+
+private fun formatDuration(totalSeconds: Long): String {
+    val h = totalSeconds / 3600L
+    val m = (totalSeconds % 3600L) / 60L
+    val s = totalSeconds % 60L
+    return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
 }

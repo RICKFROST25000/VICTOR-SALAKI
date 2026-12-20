@@ -7,10 +7,12 @@ import android.os.Build
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.net.InetSocketAddress
-import java.net.Socket
 
 data class RuntimeReadiness(
+    val slipstreamBinaryPresent: Boolean,
+    val slipstreamBinaryExecutable: Boolean,
+    val slipstreamBinaryPath: String,
+    val slipstreamProcessRunning: Boolean,
     val hevLibraryLoaded: Boolean,
     val hevLibraryMessage: String,
     val vpnPermissionGranted: Boolean,
@@ -18,8 +20,13 @@ data class RuntimeReadiness(
     val localListenerPort: Int,
     val isHevRunning: Boolean
 ) {
+    val canStartEndToEnd: Boolean
+        get() = hevLibraryLoaded && (slipstreamBinaryPresent || localListenerReachable)
+
     val allReady: Boolean
-        get() = hevLibraryLoaded && vpnPermissionGranted && localListenerReachable
+        get() = hevLibraryLoaded &&
+            (slipstreamBinaryPresent || localListenerReachable) &&
+            vpnPermissionGranted
 }
 
 object HevVpnController {
@@ -55,32 +62,39 @@ object HevVpnController {
         )
     }
 
-    suspend fun probeReadiness(context: Context, localPort: Int): RuntimeReadiness =
-        withContext(Dispatchers.IO) {
-            val loaded = TProxyService.isLibraryLoaded()
-            val libMsg = if (loaded) {
-                "libhev-socks5-tunnel.so loaded"
-            } else {
-                TProxyService.getLoadError() ?: "libhev-socks5-tunnel.so not packaged"
-            }
-            val running = if (loaded) runCatching { TProxyService.TProxyIsRunning() }.getOrDefault(false) else false
-            val vpnGranted = runCatching { VpnService.prepare(context) == null }.getOrDefault(false)
-            val reachable = runCatching {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress("127.0.0.1", localPort), 500)
-                }
-                true
-            }.getOrDefault(false)
-
-            RuntimeReadiness(
-                hevLibraryLoaded = loaded,
-                hevLibraryMessage = libMsg,
-                vpnPermissionGranted = vpnGranted,
-                localListenerReachable = reachable,
-                localListenerPort = localPort,
-                isHevRunning = running
-            )
+    suspend fun probeReadiness(
+        context: Context,
+        localPort: Int,
+        clientProcessRunning: Boolean
+    ): RuntimeReadiness = withContext(Dispatchers.IO) {
+        val binary = SlipstreamProcessManager.inspectBinary(context)
+        val loaded = TProxyService.isLibraryLoaded()
+        val libMsg = if (loaded) {
+            "libhev-socks5-tunnel.so loaded"
+        } else {
+            TProxyService.getLoadError() ?: "libhev-socks5-tunnel.so not packaged"
         }
+        val running = if (loaded) {
+            runCatching { TProxyService.TProxyIsRunning() }.getOrDefault(false)
+        } else {
+            false
+        }
+        val vpnGranted = runCatching { VpnService.prepare(context) == null }.getOrDefault(false)
+        val reachable = SlipstreamProcessManager.isPortListening(localPort, timeoutMs = 500)
+
+        RuntimeReadiness(
+            slipstreamBinaryPresent = binary.exists,
+            slipstreamBinaryExecutable = binary.executable,
+            slipstreamBinaryPath = binary.path,
+            slipstreamProcessRunning = clientProcessRunning,
+            hevLibraryLoaded = loaded,
+            hevLibraryMessage = libMsg,
+            vpnPermissionGranted = vpnGranted,
+            localListenerReachable = reachable,
+            localListenerPort = localPort,
+            isHevRunning = running
+        )
+    }
 
     fun readStatsOrNull(): Pair<Long, Long>? {
         if (!TProxyService.isLibraryLoaded()) return null

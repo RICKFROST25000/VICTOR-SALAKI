@@ -200,15 +200,6 @@ jobs:
             --target ${{ matrix.rust_target }} \
             --features "slipstream-ffi/openssl-vendored,slipstream-ffi/picoquic-minimal-build"
 
-      - name: Build slipstream-server (Android)
-        shell: bash
-        env:
-          GIT_TERMINAL_PROMPT: "0"
-        run: |
-          cargo build -p slipstream-server --release \
-            --target ${{ matrix.rust_target }} \
-            --features "slipstream-ffi/openssl-vendored,slipstream-ffi/picoquic-minimal-build"
-
       - name: Dump picoquic build logs (on failure)
         if: failure()
         shell: bash
@@ -220,7 +211,7 @@ jobs:
             tail -200 "$f"
           done
 
-      - name: Package as jniLibs
+      - name: Package client as jniLibs
         shell: bash
         run: |
           set -euo pipefail
@@ -228,10 +219,9 @@ jobs:
           mkdir -p "${out_dir}"
           bin_dir="target/${{ matrix.rust_target }}/release"
           cp "${bin_dir}/slipstream-client" "${out_dir}/libslipstream-client.so"
-          cp "${bin_dir}/slipstream-server" "${out_dir}/libslipstream-server.so"
-          chmod 755 "${out_dir}"/*.so
+          chmod 755 "${out_dir}/libslipstream-client.so"
 
-      - name: Verify packaged Android executables
+      - name: Verify packaged Android client executable
         shell: bash
         run: |
           set -euo pipefail
@@ -240,17 +230,14 @@ jobs:
             armeabi-v7a) expected_machine="ARM" ;;
             *) echo "Unexpected Android ABI: ${{ matrix.abi }}"; exit 1 ;;
           esac
-          for binary in \
-            "jniLibs/${{ matrix.abi }}/libslipstream-client.so" \
-            "jniLibs/${{ matrix.abi }}/libslipstream-server.so"; do
-            [[ -x "${binary}" ]] || { echo "Missing or non-executable: ${binary}"; exit 1; }
-            machine="$(readelf -h "${binary}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
-            [[ "${machine}" == "${expected_machine}" ]] || {
-              echo "Wrong ELF arch for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'"
-              exit 1
-            }
-            echo "Verified ${binary}: ${machine}"
-          done
+          binary="jniLibs/${{ matrix.abi }}/libslipstream-client.so"
+          [[ -x "${binary}" ]] || { echo "Missing or non-executable: ${binary}"; exit 1; }
+          machine="$(readelf -h "${binary}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
+          [[ "${machine}" == "${expected_machine}" ]] || {
+            echo "Wrong ELF arch for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'"
+            exit 1
+          }
+          echo "Verified ${binary}: ${machine}"
 
       - name: Upload jniLibs artifact
         uses: actions/upload-artifact@v4

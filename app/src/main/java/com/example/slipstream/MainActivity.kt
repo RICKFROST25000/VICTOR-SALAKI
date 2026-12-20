@@ -130,7 +130,7 @@ private fun SlipstreamApp(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.startVpnAfterPermission()
+            viewModel.connectAfterVpnPermission()
         } else {
             viewModel.reportVpnPermissionDenied()
         }
@@ -143,7 +143,7 @@ private fun SlipstreamApp(
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            viewModel.startVpnAfterPermission()
+            viewModel.connectAfterVpnPermission()
         }
     }
 
@@ -157,7 +157,7 @@ private fun SlipstreamApp(
             if (prepareIntent != null) {
                 vpnPermissionLauncher.launch(prepareIntent)
             } else {
-                viewModel.startVpnAfterPermission()
+                viewModel.connectAfterVpnPermission()
             }
         }
     }
@@ -252,7 +252,7 @@ private fun SlipstreamApp(
                         TunnelScreen(
                             state = state,
                             onConnectClick = onConnectClick,
-                            onDisconnectClick = { viewModel.stopVpn() },
+                            onDisconnectClick = { viewModel.disconnect() },
                             onRefreshReadiness = { viewModel.refreshReadiness() },
                             onOpenConfigTab = { navigateTo(ConfigRoute) },
                             onOpenCodecTab = { navigateTo(CodecRoute) }

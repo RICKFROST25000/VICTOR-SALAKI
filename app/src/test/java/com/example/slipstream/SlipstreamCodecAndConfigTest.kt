@@ -1,13 +1,19 @@
 package com.example.slipstream
 
+import com.example.slipstream.core.config.AddressFamily
+import com.example.slipstream.core.config.ClientProfile
+import com.example.slipstream.core.config.CongestionControlOption
+import com.example.slipstream.core.config.LocalVpnConfig
 import com.example.slipstream.core.config.ResolverHealth
 import com.example.slipstream.core.config.ResolverMode
 import com.example.slipstream.core.config.ResolverPolicyEngine
+import com.example.slipstream.core.config.ResolverSpec
 import com.example.slipstream.core.config.Sip003Parser
 import com.example.slipstream.core.config.SlipstreamConfigRules
 import com.example.slipstream.core.dns.Base32Codec
 import com.example.slipstream.core.dns.Dotifier
 import com.example.slipstream.core.dns.VectorVerifier
+import com.example.slipstream.vpn.SlipstreamProcessManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -84,5 +90,57 @@ class SlipstreamCodecAndConfigTest {
         val snap = ResolverPolicyEngine.computePacingBudget(100_000L, 50_000L, 20_000L, 50_000L, 140)
         assertEquals(1.25, snap.gain, 0.001)
         assertTrue(snap.targetQps > 800.0)
+    }
+
+    @Test
+    fun processManager_buildsVerifiedClientArgs() {
+        val profile = ClientProfile(
+            profileName = "Test VPS",
+            domain = "t.example.com.",
+            resolvers = listOf(
+                ResolverSpec("r1", "1.1.1.1", 53, AddressFamily.V4, ResolverMode.RECURSIVE),
+                ResolverSpec("r2", "2001:db8::1", 5353, AddressFamily.V6, ResolverMode.AUTHORITATIVE, 1200)
+            ),
+            congestionControl = CongestionControlOption.BBR,
+            keepAliveIntervalMs = 250,
+            gsoEnabled = true,
+            debugPoll = true,
+            debugStreams = false
+        )
+
+        val args = SlipstreamProcessManager.buildClientArgs(
+            profile = profile,
+            localPort = 10808,
+            certFilePath = "/data/user/0/app/files/certs/pinned.pem"
+        )
+
+        assertEquals(
+            listOf(
+                "--tcp-listen-host", "127.0.0.1",
+                "--tcp-listen-port", "10808",
+                "--domain", "t.example.com",
+                "--resolver", "1.1.1.1:53",
+                "--authoritative", "[2001:db8::1]:5353@1200",
+                "--congestion-control", "bbr",
+                "--keep-alive-interval", "250",
+                "--cert", "/data/user/0/app/files/certs/pinned.pem",
+                "--gso",
+                "--debug-poll"
+            ),
+            args
+        )
+    }
+
+    @Test
+    fun configValidation_enforcesSeparatedClientAndLocalVpnRules() {
+        val validClient = ClientProfile()
+        val validVpn = LocalVpnConfig()
+        assertTrue(SlipstreamConfigRules.validate(validClient, validVpn).isEmpty())
+
+        val badVpn = validVpn.copy(localTcpPort = 0, hevUdpMode = "invalid", socksUsername = "alice", socksPassword = "")
+        val errors = SlipstreamConfigRules.validate(validClient, badVpn)
+        assertTrue(errors.any { it.contains("Local loopback port") })
+        assertTrue(errors.any { it.contains("HEV UDP mode") })
+        assertTrue(errors.any { it.contains("SOCKS5 password") })
     }
 }

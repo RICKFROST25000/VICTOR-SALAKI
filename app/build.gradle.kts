@@ -51,6 +51,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Required so ProcessBuilder can execute libslipstream-client.so from nativeLibraryDir.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
