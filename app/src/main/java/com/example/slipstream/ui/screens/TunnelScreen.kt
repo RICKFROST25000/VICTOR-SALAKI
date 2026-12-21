@@ -66,6 +66,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.slipstream.R
 import com.example.slipstream.core.config.MasterDnsEncryptionMethod
+import com.example.slipstream.core.config.VpnProfilePreset
+import com.example.slipstream.core.engine.ProfileTelemetrySnapshot
 import com.example.slipstream.ui.MainUiState
 import com.example.slipstream.ui.VpnStatus
 import com.example.slipstream.ui.components.CodeBlock
@@ -92,6 +94,7 @@ fun TunnelScreen(
     onRefreshReadiness: () -> Unit,
     onOpenConfigTab: () -> Unit,
     onOpenCodecTab: () -> Unit,
+    onSelectPreset: (VpnProfilePreset) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showYamlPreview by rememberSaveable { mutableStateOf(false) }
@@ -407,50 +410,127 @@ fun TunnelScreen(
             }
         }
 
-        // Structured High Speed Telemetry Snapshot
+        // Three-Profile Selector & Summary
         item {
-            val snap = state.telemetry
+            TelemetryCard {
+                Text("Profiles (3 Independent)", style = MaterialTheme.typography.titleMedium)
+                VpnProfilePreset.entries.forEach { preset ->
+                    val pCfg = state.profileCatalog.profileFor(preset)
+                    val pSnap = state.telemetryByProfile[preset.id]
+                        ?: ProfileTelemetrySnapshot(profileId = preset.id)
+                    val selected = state.activePreset == preset
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { onSelectPreset(preset) }
+                            .testTag("tunnel_profile_${preset.id}"),
+                        shape = MaterialTheme.shapes.small,
+                        color = if (selected) SignalCyan.copy(alpha = 0.12f) else ObsidianBg,
+                        border = BorderStroke(1.dp, if (selected) SignalCyan else BorderSubtle)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = preset.displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (selected) SignalCyan else MaterialTheme.colorScheme.onSurface
+                                )
+                                StatusPill(
+                                    label = pSnap.connectionStatus.take(12),
+                                    accent = if (pSnap.connectionStatus == "CONNECTED") EmeraldLink else SignalCyan
+                                )
+                            }
+                            Text(
+                                text = "DUP ${pCfg.packetDuplicationCount}/${pCfg.setupPacketDuplicationCount} · " +
+                                    "Resolver: ${pSnap.activeResolver ?: "Unavailable"} · " +
+                                    "Lat: ${pSnap.avgLatencyMs?.let { "${it.toInt()}ms" } ?: "—"} · " +
+                                    "Up/Dn: ${formatRate(pSnap.uploadBps)}/${formatRate(pSnap.downloadBps)} · " +
+                                    "Up: ${formatDuration(pSnap.uptimeSeconds)}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Performance Dashboard (honest Unavailable when IPC counters are not present)
+        item {
+            val snap = state.activeTelemetry
+            val activeUptime = state.connectedSinceMs?.let { ((nowMs - it).coerceAtLeast(0L)) / 1000L } ?: snap.uptimeSeconds
             TelemetryCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("${config.profileName} Telemetry", style = MaterialTheme.typography.titleMedium)
+                    Text("${config.profileName} Performance", style = MaterialTheme.typography.titleMedium)
                     StatusPill(
-                        label = if (snap.structuredTelemetrySeen) "LIVE IPC" else "NO IPC YET",
+                        label = if (snap.structuredTelemetrySeen) "LIVE IPC" else "UNAVAILABLE",
                         accent = if (snap.structuredTelemetrySeen) EmeraldLink else AmberPacing
                     )
                 }
-                if (snap.structuredTelemetrySeen) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MetricChip(
-                            label = "AVG / P95",
-                            value = "${snap.avgLatencyMs?.toInt() ?: "—"}/${snap.p95LatencyMs?.toInt() ?: "—"}ms",
-                            accent = SignalCyan,
-                            modifier = Modifier.weight(1f)
-                        )
-                        MetricChip(
-                            label = "LOSS",
-                            value = snap.resolverPacketLossRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "—",
-                            accent = if ((snap.resolverPacketLossRatio ?: 0.0) < 0.05) EmeraldLink else AmberPacing,
-                            modifier = Modifier.weight(1f)
-                        )
-                        MetricChip(
-                            label = "OVERHEAD",
-                            value = String.format(Locale.US, "%.0f%%", snap.estimatedDuplicationOverheadRatio * 100.0),
-                            accent = SignalCyan,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Text(
-                        text = "Copies ${snap.transmittedCopies} / Orig ${snap.originalPackets} · Retrans ${snap.retransmissions} · Reconnects ${snap.reconnectionCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricChip(
+                        label = "UP SPEED",
+                        value = formatRate(snap.uploadBps),
+                        accent = SignalCyan,
+                        modifier = Modifier.weight(1f)
                     )
-                } else {
+                    MetricChip(
+                        label = "DOWN SPEED",
+                        value = formatRate(snap.downloadBps),
+                        accent = EmeraldLink,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "UPTIME",
+                        value = formatDuration(activeUptime),
+                        accent = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricChip(
+                        label = "RESOLVER",
+                        value = snap.resolverHealthLabel.uppercase(),
+                        accent = if (snap.resolverHealthLabel == "Healthy") EmeraldLink else AmberPacing,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "LOSS",
+                        value = snap.resolverPacketLossRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "—",
+                        accent = if ((snap.resolverPacketLossRatio ?: 0.0) < 0.05) EmeraldLink else AmberPacing,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "RETRANS",
+                        value = snap.retransmissions?.toString() ?: "—",
+                        accent = SignalCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    text = "Total Up: ${snap.totalUploadBytes?.let { formatBytes(it) } ?: "Unavailable"} · " +
+                        "Total Down: ${snap.totalDownloadBytes?.let { formatBytes(it) } ?: "Unavailable"} · " +
+                        "Reconnects: ${snap.reconnectionCount}\n" +
+                        "Packets: orig ${snap.originalPackets ?: "—"}, copies ${snap.transmittedCopies ?: "—"}, " +
+                        "overhead ${snap.estimatedDuplicationOverheadRatio?.let { String.format(Locale.US, "%.0f%%", it * 100.0) } ?: "Unavailable"}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!snap.structuredTelemetrySeen) {
                     Text(
-                        text = "Connect with a MasterDnsVPN client emitting NDJSON telemetry frames to populate latency percentiles, loss, packet copies, and overhead. Logs are never scraped.",
+                        text = "Live rates, packet loss, copies, and retransmissions appear once MasterDnsVPN emits structured NDJSON frames. Metrics are never fabricated.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -812,6 +892,9 @@ private fun formatBytes(bytes: Long): String {
     if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
     return String.format(Locale.US, "%.2f GB", mb / 1024.0)
 }
+
+private fun formatRate(bps: Long?): String =
+    bps?.let { "${formatBytes(it)}/s" } ?: "—"
 
 private fun formatDuration(totalSeconds: Long): String {
     val h = totalSeconds / 3600L

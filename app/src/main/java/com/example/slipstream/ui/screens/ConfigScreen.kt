@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,6 +49,7 @@ import com.example.slipstream.core.config.MasterDnsConfigRules
 import com.example.slipstream.core.config.MasterDnsEncryptionMethod
 import com.example.slipstream.core.config.MasterDnsLogLevel
 import com.example.slipstream.core.config.ResolverBalancingStrategy
+import com.example.slipstream.core.config.VpnProfilePreset
 import com.example.slipstream.ui.AppStateViewModel
 import com.example.slipstream.ui.MainUiState
 import com.example.slipstream.ui.components.CodeBlock
@@ -131,6 +133,35 @@ private fun MasterDnsConfigTab(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
+            TelemetryCard {
+                SectionHeader(
+                    "VPN Profile (3 Independent Profiles)",
+                    "Switching preserves each profile's saved settings and telemetry"
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VpnProfilePreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = state.activePreset == preset,
+                            onClick = { viewModel.selectPreset(preset) },
+                            label = { Text(preset.displayName, maxLines = 1) },
+                            modifier = Modifier.testTag("profile_chip_${preset.id}")
+                        )
+                    }
+                }
+                Text(
+                    text = "Active: ${config.profileName} · Default selection on first launch: High Speed · Initial duplication for all 3 profiles: 4 / 4",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        item {
             val neg = state.duplicationNegotiation
             TelemetryCard {
                 Row(
@@ -139,8 +170,8 @@ private fun MasterDnsConfigTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     SectionHeader(
-                        "Active Profile: ${config.profileName}",
-                        "Single optimized tunnel profile (client-side duplication)",
+                        "Packet Duplication",
+                        "${config.profileName} (client-side only)",
                         modifier = Modifier.weight(1f)
                     )
                     StatusPill(
@@ -154,24 +185,58 @@ private fun MasterDnsConfigTab(
                 }
 
                 Text(
-                    text = "PACKET_DUPLICATION_COUNT = ${config.packetDuplicationCount}",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
+                    text = "Requested: ${neg.requestedNormal}/${neg.requestedSetup} · Effective: ${neg.effectiveNormal}/${neg.effectiveSetup} · VPS Max: ${neg.serverMaxNormal ?: "—"}/${neg.serverMaxSetup ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = if (neg.wasCapped) AmberPacing else SignalCyan
                 )
+
                 Text(
-                    text = "SETUP_PACKET_DUPLICATION_COUNT = ${config.setupPacketDuplicationCount}",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
+                    text = "PACKET_DUPLICATION_COUNT: ${config.packetDuplicationCount} (1–10, default 4)",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = config.packetDuplicationCount.toFloat(),
+                    onValueChange = { raw ->
+                        val nextNormal = raw.toInt().coerceIn(1, 10)
+                        val nextSetup = maxOf(config.setupPacketDuplicationCount, nextNormal).coerceIn(nextNormal, 12)
+                        viewModel.updatePacketDuplication(nextNormal, nextSetup)
+                    },
+                    valueRange = 1f..10f,
+                    steps = 8,
+                    modifier = Modifier.testTag("packet_dup_slider")
+                )
+
+                Text(
+                    text = "SETUP_PACKET_DUPLICATION_COUNT: ${config.setupPacketDuplicationCount} (${config.packetDuplicationCount}–12, default 4)",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = config.setupPacketDuplicationCount.toFloat(),
+                    onValueChange = { raw ->
+                        val nextSetup = raw.toInt().coerceIn(config.packetDuplicationCount, 12)
+                        viewModel.updatePacketDuplication(config.packetDuplicationCount, nextSetup)
+                    },
+                    valueRange = config.packetDuplicationCount.toFloat()..12f,
+                    steps = (12 - config.packetDuplicationCount - 1).coerceAtLeast(0),
+                    modifier = Modifier.testTag("setup_dup_slider")
                 )
 
                 if (neg.wasCapped) {
                     Text(
-                        text = "VPS session limit active: server max ${neg.serverMaxNormal ?: "—"}/${neg.serverMaxSetup ?: "—"}. Effective values are capped automatically.",
+                        text = "VPS limit enforced: requested ${neg.requestedNormal}/${neg.requestedSetup}, effective ${neg.effectiveNormal}/${neg.effectiveSetup}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AmberPacing
                     )
                 }
 
+                ToggleRow(
+                    title = "Experimental adaptive duplication (monitoring opt-in)",
+                    checked = config.adaptiveDuplicationEnabled,
+                    onCheckedChange = { viewModel.updateAdaptiveDuplication(it) }
+                )
+
                 Text(
-                    text = "Distinct from server-side PACKET_BLOCK_CONTROL_DUPLICATION. Effective duplication automatically respects limits negotiated with the MasterDnsVPN VPS.",
+                    text = "Distinct from server-side PACKET_BLOCK_CONTROL_DUPLICATION. Adaptive mode never alters persisted profile defaults and only reacts to sustained loss (never latency alone).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

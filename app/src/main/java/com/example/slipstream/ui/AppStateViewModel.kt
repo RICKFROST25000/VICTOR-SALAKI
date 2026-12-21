@@ -13,17 +13,20 @@ import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.slipstream.core.config.DuplicationNegotiation
+import com.example.slipstream.core.config.ErrorSeverity
 import com.example.slipstream.core.config.LocalVpnConfig
 import com.example.slipstream.core.config.MasterDnsCompression
 import com.example.slipstream.core.config.MasterDnsConfig
 import com.example.slipstream.core.config.MasterDnsConfigRules
 import com.example.slipstream.core.config.MasterDnsEncryptionMethod
 import com.example.slipstream.core.config.MasterDnsLogLevel
+import com.example.slipstream.core.config.ProfileCatalog
 import com.example.slipstream.core.config.ProfileStore
 import com.example.slipstream.core.config.ProfileStoreCodec
 import com.example.slipstream.core.config.ResolverBalancingStrategy
 import com.example.slipstream.core.config.ResolverSpec
 import com.example.slipstream.core.config.TunnelErrorCode
+import com.example.slipstream.core.config.VpnProfilePreset
 import com.example.slipstream.core.dns.DnsProbeResult
 import com.example.slipstream.core.dns.LiveDnsProbeClient
 import com.example.slipstream.core.dns.VectorSuiteSummary
@@ -33,6 +36,7 @@ import com.example.slipstream.core.engine.DuplicationAdjustmentEvent
 import com.example.slipstream.core.engine.EngineEvent
 import com.example.slipstream.core.engine.NetworkRecoveryPolicy
 import com.example.slipstream.core.engine.ProfileTelemetrySnapshot
+import com.example.slipstream.core.engine.RecoveryState
 import com.example.slipstream.core.engine.ResolverDiagnostics
 import com.example.slipstream.core.engine.ResolverHealthRecord
 import com.example.slipstream.vpn.HevVpnController
@@ -67,7 +71,9 @@ data class LogEntry(
     val timestamp: String,
     val level: LogLevel,
     val tag: String,
-    val message: String
+    val message: String,
+    val severity: ErrorSeverity? = null,
+    val recommendedAction: String? = null
 )
 
 enum class VpnStatus {
@@ -81,7 +87,7 @@ enum class VpnStatus {
 }
 
 data class MainUiState(
-    val masterDnsConfig: MasterDnsConfig = MasterDnsConfigRules.highSpeedConfig(),
+    val profileCatalog: ProfileCatalog = ProfileStoreCodec.defaultCatalog(),
     val localVpnConfig: LocalVpnConfig = LocalVpnConfig(),
     val validationErrors: List<String> = emptyList(),
     val vpnStatus: VpnStatus = VpnStatus.DISCONNECTED,
@@ -92,8 +98,9 @@ data class MainUiState(
     val checkingReadiness: Boolean = false,
     val activeNetworkLabel: String = "Checking...",
     val activeNetworkValidated: Boolean = false,
+    val recoveryState: RecoveryState = RecoveryState.IDLE,
     val recoveryStatusLabel: String? = null,
-    val telemetry: ProfileTelemetrySnapshot = ProfileStoreCodec.defaultTelemetry(),
+    val telemetryByProfile: Map<String, ProfileTelemetrySnapshot> = ProfileStoreCodec.defaultTelemetryMap(),
     val resolverHistory: Map<String, ResolverHealthRecord> = emptyMap(),
     val duplicationAdjustments: List<DuplicationAdjustmentEvent> = emptyList(),
     val serverMaxPacketDuplication: Int? = null,
@@ -113,6 +120,10 @@ data class MainUiState(
     val trafficRxBytes: Long = 0L,
     val connectedSinceMs: Long? = null
 ) {
+    val activePreset: VpnProfilePreset get() = profileCatalog.activePreset
+    val masterDnsConfig: MasterDnsConfig get() = profileCatalog.activeConfig
+    val activeTelemetry: ProfileTelemetrySnapshot
+        get() = telemetryByProfile[activePreset.id] ?: ProfileTelemetrySnapshot(profileId = activePreset.id)
     val duplicationNegotiation: DuplicationNegotiation
         get() = DuplicationNegotiation(
             requestedNormal = activeRuntimeNormalDuplication ?: masterDnsConfig.packetDuplicationCount,
@@ -189,10 +200,13 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         override fun onLost(network: Network) {
             val current = _uiState.value
             if (current.vpnStatus == VpnStatus.CONNECTED || current.clientProcessRunning) {
+                recoveryPolicy.updateState(RecoveryState.WAITING_FOR_NETWORK)
                 appendLog(
                     LogLevel.WARN,
                     TunnelErrorCode.NETWORK_CHANGED.label,
-                    "Underlying network lost — waiting for validated network"
+                    "Underlying network lost — waiting for validated network",
+                    severity = TunnelErrorCode.NETWORK_CHANGED.severity,
+                    recommendedAction = TunnelErrorCode.NETWORK_CHANGED.recommendedAction
                 )
                 pendingNetworkRecoveryReason = "Network lost"
                 _uiState.update {
@@ -200,7 +214,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         activeNetworkLabel = "Offline",
                         activeNetworkValidated = false,
                         lastErrorCode = TunnelErrorCode.NETWORK_CHANGED,
-                        recoveryStatusLabel = "Waiting for validated network..."
+                        recoveryState = RecoveryState.WAITING_FOR_NETWORK,
+                        recoveryStatusLabel = RecoveryState.WAITING_FOR_NETWORK.label
                     )
                 }
             }
@@ -224,6 +239,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                             vpnStatus = VpnStatus.CONNECTED,
                             vpnMessage = message.ifBlank { "Tunnel connected" },
                             lastErrorCode = null,
+                            recoveryState = RecoveryState.IDLE,
                             recoveryStatusLabel = null,
                             connectedSinceMs = it.connectedSinceMs ?: now
                         )
@@ -231,6 +247,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     updateActiveTelemetry { snap ->
                         snap.copy(
                             connectionStatus = "CONNECTED",
+                            connectionStartTimeMs = snap.connectionStartTimeMs ?: now,
                             lastSuccessfulConnectionMs = now
                         )
                     }
@@ -241,17 +258,30 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     stopMonitoringLoop()
                     processManager.stop()
                     val code = errorCode ?: TunnelErrorCode.HEV_START_FAILED
+                    val sessionSec = currentSessionDurationSeconds()
                     _uiState.update {
                         it.copy(
                             vpnStatus = VpnStatus.ERROR,
-                            vpnMessage = message.ifBlank { "HEV tunnel failed to start" },
+                            vpnMessage = message.ifBlank { code.explanation },
                             lastErrorCode = code,
                             clientProcessRunning = false,
                             connectedSinceMs = null
                         )
                     }
-                    updateActiveTelemetry { it.copy(connectionStatus = code.label) }
-                    appendLog(LogLevel.ERROR, code.label, message.ifBlank { "HEV tunnel error" })
+                    updateActiveTelemetry { snap ->
+                        snap.copy(
+                            connectionStatus = code.label,
+                            connectionStartTimeMs = null,
+                            totalConnectionDurationSeconds = snap.totalConnectionDurationSeconds + sessionSec
+                        )
+                    }
+                    appendLog(
+                        LogLevel.ERROR,
+                        code.label,
+                        message.ifBlank { code.explanation },
+                        severity = code.severity,
+                        recommendedAction = code.recommendedAction
+                    )
                 }
                 else -> {
                     stopMonitoringLoop()
@@ -260,6 +290,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                         suppressNextDisconnectBroadcast = false
                         appendLog(LogLevel.INFO, "HEV", message.ifBlank { "HEV tunnel closed after client error" })
                     } else {
+                        val sessionSec = currentSessionDurationSeconds()
                         _uiState.update {
                             it.copy(
                                 vpnStatus = VpnStatus.DISCONNECTED,
@@ -273,7 +304,13 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                                 activeRuntimeSetupDuplication = null
                             )
                         }
-                        updateActiveTelemetry { it.copy(connectionStatus = "DISCONNECTED") }
+                        updateActiveTelemetry { snap ->
+                            snap.copy(
+                                connectionStatus = "DISCONNECTED",
+                                connectionStartTimeMs = null,
+                                totalConnectionDurationSeconds = snap.totalConnectionDurationSeconds + sessionSec
+                            )
+                        }
                         appendLog(LogLevel.INFO, "HEV", message.ifBlank { "VPN disconnected" })
                     }
                 }
@@ -283,16 +320,16 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
     }
 
     init {
-        val loadedConfig = store.loadMasterDnsConfig()
+        val loadedCatalog = store.loadCatalog()
         val loadedVpn = store.loadLocalVpnConfig()
-        val loadedTelemetry = store.loadTelemetry()
+        val loadedTelemetry = store.loadTelemetryMap()
         val loadedHistory = store.loadResolverHistory()
-        val validation = MasterDnsConfigRules.validate(loadedConfig, loadedVpn)
+        val validation = MasterDnsConfigRules.validate(loadedCatalog.activeConfig, loadedVpn)
         _uiState.update {
             it.copy(
-                masterDnsConfig = loadedConfig,
+                profileCatalog = loadedCatalog,
                 localVpnConfig = loadedVpn,
-                telemetry = loadedTelemetry,
+                telemetryByProfile = loadedTelemetry,
                 resolverHistory = loadedHistory,
                 validationErrors = validation.errors,
                 activeNetworkLabel = currentTransportLabel()
@@ -303,10 +340,15 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         appendLog(
             LogLevel.INFO,
             "APP",
-            "MasterDnsVPN initialized (profile=${loadedConfig.profileName}, dup=${loadedConfig.packetDuplicationCount}/${loadedConfig.setupPacketDuplicationCount}, ABI=${MasterDnsVPNProcessManager.detectPreferredAbi()})"
+            "MasterDnsVPN initialized (active=${loadedCatalog.activePreset.displayName}, dup=${loadedCatalog.activeConfig.packetDuplicationCount}/${loadedCatalog.activeConfig.setupPacketDuplicationCount}, ABI=${MasterDnsVPNProcessManager.detectPreferredAbi()})"
         )
         refreshReadiness()
         runGoldenVectors()
+    }
+
+    private fun currentSessionDurationSeconds(): Long {
+        val start = _uiState.value.connectedSinceMs ?: return 0L
+        return ((System.currentTimeMillis() - start).coerceAtLeast(0L)) / 1000L
     }
 
     private fun registerVpnReceiver() {
@@ -357,11 +399,20 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         if (current.vpnStatus != VpnStatus.CONNECTED && !current.clientProcessRunning) return
 
         val reason = "Switched to $newLabel"
-        appendLog(LogLevel.WARN, TunnelErrorCode.NETWORK_CHANGED.label, reason)
+        val nextRecoveryState = if (validated) RecoveryState.NETWORK_CHANGED else RecoveryState.WAITING_FOR_NETWORK
+        recoveryPolicy.updateState(nextRecoveryState)
+        appendLog(
+            LogLevel.WARN,
+            TunnelErrorCode.NETWORK_CHANGED.label,
+            reason,
+            severity = TunnelErrorCode.NETWORK_CHANGED.severity,
+            recommendedAction = TunnelErrorCode.NETWORK_CHANGED.recommendedAction
+        )
         _uiState.update {
             it.copy(
                 lastErrorCode = TunnelErrorCode.NETWORK_CHANGED,
-                recoveryStatusLabel = if (validated) "Preparing recovery..." else "Waiting for $newLabel validation..."
+                recoveryState = nextRecoveryState,
+                recoveryStatusLabel = if (validated) "Network changed ($newLabel)" else "Waiting for $newLabel validation..."
             )
         }
 
@@ -372,39 +423,62 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun setRecoveryPhase(phase: RecoveryState, detail: String? = null) {
+        recoveryPolicy.updateState(phase)
+        _uiState.update {
+            it.copy(
+                recoveryState = phase,
+                recoveryStatusLabel = detail ?: phase.label
+            )
+        }
+    }
+
     private fun scheduleValidatedRecovery(reason: String) {
         if (recoveryPolicy.recoveryInFlight) return
         val delayMs = recoveryPolicy.beginAttempt() ?: run {
-            _uiState.update { it.copy(recoveryStatusLabel = "Auto-recovery paused after max attempts") }
-            appendLog(LogLevel.ERROR, TunnelErrorCode.NETWORK_CHANGED.label, "Auto-recovery stopped after max backoff attempts")
+            setRecoveryPhase(RecoveryState.RECOVERY_FAILED, "Recovery failed — max backoff attempts reached")
+            appendLog(
+                LogLevel.ERROR,
+                TunnelErrorCode.NETWORK_CHANGED.label,
+                "Auto-recovery stopped after max backoff attempts",
+                severity = TunnelErrorCode.NETWORK_CHANGED.severity,
+                recommendedAction = TunnelErrorCode.NETWORK_CHANGED.recommendedAction
+            )
             return
         }
         reconnectJob?.cancel()
         reconnectJob = viewModelScope.launch {
             recoveryMutex.withLock {
-                _uiState.update {
-                    it.copy(recoveryStatusLabel = "Recovering in ${delayMs / 1000}s (attempt ${recoveryPolicy.attemptCount})...")
-                }
+                val startMs = System.currentTimeMillis()
+                setRecoveryPhase(
+                    RecoveryState.WAITING_FOR_NETWORK,
+                    "Recovering in ${delayMs / 1000}s (attempt ${recoveryPolicy.attemptCount})..."
+                )
                 delay(delayMs)
-                val now = System.currentTimeMillis()
                 appendLog(LogLevel.INFO, "NET", "Recovery attempt ${recoveryPolicy.attemptCount}: $reason")
-                updateActiveTelemetry { snap ->
-                    snap.copy(
-                        reconnectionCount = snap.reconnectionCount + 1,
-                        lastNetworkRecoveryMs = now,
-                        lastNetworkRecoveryReason = reason
-                    )
-                }
+                setRecoveryPhase(RecoveryState.RECONNECTING_RESOLVER, "Reconnecting resolver pool...")
                 // Stop HEV -> stop old process -> single fresh connect sequence
                 disconnect(clearRecovery = false)
                 delay(350L)
-                val succeeded = initiateConnectInternal()
+                val succeeded = initiateConnectInternal(isRecovery = true)
+                val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 recoveryPolicy.onAttemptFinished(succeeded)
+                updateActiveTelemetry { snap ->
+                    snap.withRecoveryOutcome(
+                        succeeded = succeeded,
+                        durationMs = durationMs,
+                        reason = reason,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                }
                 if (succeeded) {
                     pendingNetworkRecoveryReason = null
-                    _uiState.update { it.copy(recoveryStatusLabel = "Recovered ($reason)") }
+                    setRecoveryPhase(RecoveryState.TUNNEL_RECOVERED, "Tunnel recovered ($reason)")
                 } else {
-                    _uiState.update { it.copy(recoveryStatusLabel = "Recovery attempt ${recoveryPolicy.attemptCount} failed") }
+                    setRecoveryPhase(
+                        RecoveryState.RECOVERY_FAILED,
+                        "Recovery failed (attempt ${recoveryPolicy.attemptCount})"
+                    )
                 }
             }
         }
@@ -414,7 +488,13 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         val now = System.currentTimeMillis()
         when (event) {
             is EngineEvent.ErrorEvent -> {
-                appendLog(LogLevel.ERROR, event.code.label, event.message)
+                appendLog(
+                    LogLevel.ERROR,
+                    event.code.label,
+                    event.message,
+                    severity = event.severity,
+                    recommendedAction = event.recommendedAction
+                )
                 _uiState.update { it.copy(lastErrorCode = event.code) }
             }
             is EngineEvent.NegotiationEvent -> {
@@ -448,16 +528,21 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 val uptimeSec = _uiState.value.connectedSinceMs?.let { ((now - it).coerceAtLeast(0L)) / 1000L } ?: 0L
                 val neg = _uiState.value.duplicationNegotiation
                 updateActiveTelemetry { snap ->
-                    snap.copy(
+                    snap.withSpeedSample(event.uploadBps, event.downloadBps).copy(
                         uptimeSeconds = uptimeSec,
+                        activeResolver = event.activeResolver ?: snap.activeResolver,
+                        resolverHealthLabel = when {
+                            event.healthyResolvers > 0 -> "Healthy"
+                            event.totalResolvers > 0 -> "Unavailable"
+                            else -> snap.resolverHealthLabel
+                        },
                         avgLatencyMs = event.avgLatencyMs,
                         p50LatencyMs = event.p50LatencyMs,
                         p95LatencyMs = event.p95LatencyMs,
                         successfulResolverCount = event.healthyResolvers,
                         totalResolverCount = event.totalResolvers,
+                        resolverFailureCount = event.failedResolvers,
                         resolverPacketLossRatio = event.packetLossRatio,
-                        uploadBps = event.uploadBps,
-                        downloadBps = event.downloadBps,
                         totalUploadBytes = event.totalUploadBytes,
                         totalDownloadBytes = event.totalDownloadBytes,
                         originalPackets = event.originalPackets,
@@ -482,6 +567,18 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                     val nextHistory = current.resolverHistory + (event.resolverAddress to updated)
                     store.saveResolverHistory(nextHistory)
                     current.copy(resolverHistory = nextHistory)
+                }
+                updateActiveTelemetry { snap ->
+                    if (snap.activeResolver == null || snap.activeResolver == event.resolverAddress) {
+                        val rec = _uiState.value.resolverHistory[event.resolverAddress]
+                        snap.copy(
+                            activeResolver = event.resolverAddress,
+                            resolverHealthLabel = rec?.healthState?.label ?: snap.resolverHealthLabel,
+                            resolverRecoveryTimeMs = rec?.recoveryTimeMs ?: snap.resolverRecoveryTimeMs
+                        )
+                    } else {
+                        snap
+                    }
                 }
             }
             is EngineEvent.SessionStateEvent -> {
@@ -513,9 +610,11 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             retransmissionRatio = retransRatio,
             rttMs = stats.avgLatencyMs ?: 0.0,
             nowMs = nowMs,
-            supportsLiveUpdate = state.supportsLiveDuplicationUpdate
+            supportsLiveUpdate = state.supportsLiveDuplicationUpdate,
+            profileId = state.activePreset.id
         ) ?: return
 
+        // Adaptive monitoring never mutates persisted profile configuration.
         _uiState.update { current ->
             current.copy(
                 activeRuntimeNormalDuplication = event.newNormal,
@@ -527,7 +626,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             LogLevel.WARN,
             "ADAPT",
             "Duplication ${event.previousNormal}/${event.previousSetup} -> ${event.newNormal}/${event.newSetup}: ${event.reason}" +
-                if (event.appliedViaRestart) " (scheduled controlled restart)" else ""
+                if (event.appliedViaRestart) " (controlled restart)" else " (live)"
         )
         if (event.appliedViaRestart && state.vpnStatus == VpnStatus.CONNECTED) {
             viewModelScope.launch {
@@ -553,7 +652,13 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         super.onCleared()
     }
 
-    fun appendLog(level: LogLevel, tag: String, message: String) {
+    fun appendLog(
+        level: LogLevel,
+        tag: String,
+        message: String,
+        severity: ErrorSeverity? = null,
+        recommendedAction: String? = null
+    ) {
         val state = _uiState.value
         val sanitized = MasterDnsConfigRules.redactSecrets(
             line = message,
@@ -565,7 +670,9 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             timestamp = timeFormat.format(Date()),
             level = level,
             tag = tag,
-            message = sanitized
+            message = sanitized,
+            severity = severity,
+            recommendedAction = recommendedAction
         )
         _uiState.update { current ->
             current.copy(logs = (listOf(entry) + current.logs).take(250))
@@ -610,7 +717,8 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
     private suspend fun initiateConnectInternal(
         overrideNormal: Int? = null,
-        overrideSetup: Int? = null
+        overrideSetup: Int? = null,
+        isRecovery: Boolean = false
     ): Boolean {
         if (!connectionMutex.tryLock()) {
             appendLog(LogLevel.WARN, "ORCH", "Connection attempt ignored (already in progress)")
@@ -627,6 +735,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 return false
             }
 
+            if (isRecovery) setRecoveryPhase(RecoveryState.STARTING_MASTERDNSVPN)
             _uiState.update {
                 it.copy(
                     vpnStatus = VpnStatus.STARTING_CLIENT,
@@ -656,6 +765,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
 
                 val effNormal = overrideNormal ?: config.packetDuplicationCount
                 val effSetup = overrideSetup ?: config.setupPacketDuplicationCount
+                if (isRecovery) setRecoveryPhase(RecoveryState.CHECKING_SOCKS5)
                 _uiState.update {
                     it.copy(
                         vpnStatus = VpnStatus.VERIFYING_SOCKS5,
@@ -699,6 +809,7 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 return false
             }
 
+            if (isRecovery) setRecoveryPhase(RecoveryState.RESTORING_HEV)
             startHevServiceLocked(vpn)
             return true
         } finally {
@@ -750,8 +861,14 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             reconnectJob?.cancel()
             recoveryPolicy.reset()
             pendingNetworkRecoveryReason = null
-            _uiState.update { it.copy(recoveryStatusLabel = null) }
+            _uiState.update {
+                it.copy(
+                    recoveryState = RecoveryState.IDLE,
+                    recoveryStatusLabel = null
+                )
+            }
         }
+        val sessionSec = currentSessionDurationSeconds()
         stopMonitoringLoop()
         appendLog(LogLevel.INFO, "ORCH", "Stopping HEV VPN before terminating MasterDnsVPN")
         HevVpnController.stop(getApplication())
@@ -769,10 +886,20 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 activeRuntimeSetupDuplication = null
             )
         }
+        if (sessionSec > 0L) {
+            updateActiveTelemetry { snap ->
+                snap.copy(
+                    connectionStatus = "DISCONNECTED",
+                    connectionStartTimeMs = null,
+                    totalConnectionDurationSeconds = snap.totalConnectionDurationSeconds + sessionSec
+                )
+            }
+        }
         refreshReadiness()
     }
 
     private fun handleUnexpectedClientExit(exitCode: Int, errorCode: TunnelErrorCode) {
+        val sessionSec = currentSessionDurationSeconds()
         stopMonitoringLoop()
         val msg = "MasterDnsVPN exited unexpectedly (code=$exitCode, ${errorCode.label}); closing VPN."
         suppressNextDisconnectBroadcast = true
@@ -786,8 +913,20 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
                 connectedSinceMs = null
             )
         }
-        updateActiveTelemetry { it.copy(connectionStatus = errorCode.label) }
-        appendLog(LogLevel.ERROR, errorCode.label, msg)
+        updateActiveTelemetry { snap ->
+            snap.copy(
+                connectionStatus = errorCode.label,
+                connectionStartTimeMs = null,
+                totalConnectionDurationSeconds = snap.totalConnectionDurationSeconds + sessionSec
+            )
+        }
+        appendLog(
+            LogLevel.ERROR,
+            errorCode.label,
+            msg,
+            severity = errorCode.severity,
+            recommendedAction = errorCode.recommendedAction
+        )
     }
 
     private fun setError(code: TunnelErrorCode, message: String) {
@@ -800,15 +939,29 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
             )
         }
         updateActiveTelemetry { it.copy(connectionStatus = code.label) }
-        appendLog(LogLevel.ERROR, code.label, message)
+        appendLog(
+            LogLevel.ERROR,
+            code.label,
+            message,
+            severity = code.severity,
+            recommendedAction = code.recommendedAction
+        )
     }
 
     private fun updateActiveTelemetry(transform: (ProfileTelemetrySnapshot) -> ProfileTelemetrySnapshot) {
         _uiState.update { current ->
-            val updated = transform(current.telemetry)
-                .copy(profileId = MasterDnsConfigRules.HIGH_SPEED_PROFILE_ID)
-            store.saveTelemetry(updated)
-            current.copy(telemetry = updated)
+            val id = current.activePreset.id
+            val existing = current.telemetryByProfile[id] ?: ProfileTelemetrySnapshot(
+                profileId = id,
+                requestedPacketDuplication = current.masterDnsConfig.packetDuplicationCount,
+                requestedSetupDuplication = current.masterDnsConfig.setupPacketDuplicationCount,
+                effectivePacketDuplication = current.masterDnsConfig.packetDuplicationCount,
+                effectiveSetupDuplication = current.masterDnsConfig.setupPacketDuplicationCount
+            )
+            val updated = transform(existing).copy(profileId = id)
+            val nextMap = current.telemetryByProfile + (id to updated)
+            store.saveTelemetryMap(nextMap)
+            current.copy(telemetryByProfile = nextMap)
         }
     }
 
@@ -838,12 +991,62 @@ class AppStateViewModel(application: Application) : AndroidViewModel(application
         monitorJob = null
     }
 
+    fun selectPreset(preset: VpnProfilePreset) {
+        adaptiveController.reset()
+        _uiState.update { current ->
+            val nextCatalog = current.profileCatalog.withActivePreset(preset)
+            store.saveCatalog(nextCatalog)
+            val validation = MasterDnsConfigRules.validate(nextCatalog.activeConfig, current.localVpnConfig)
+            current.copy(
+                profileCatalog = nextCatalog,
+                validationErrors = validation.errors,
+                serverMaxPacketDuplication = null,
+                serverMaxSetupDuplication = null,
+                activeRuntimeNormalDuplication = null,
+                activeRuntimeSetupDuplication = null
+            )
+        }
+        val active = _uiState.value.masterDnsConfig
+        appendLog(
+            LogLevel.INFO,
+            "PROFILE",
+            "Switched to ${preset.displayName} (dup=${active.packetDuplicationCount}/${active.setupPacketDuplicationCount})"
+        )
+    }
+
     fun updateMasterDnsConfig(transform: (MasterDnsConfig) -> MasterDnsConfig) {
         _uiState.update { current ->
-            val updated = ProfileStoreCodec.enforceHighSpeedIdentity(transform(current.masterDnsConfig))
-            store.saveMasterDnsConfig(updated)
+            val preset = current.activePreset
+            val updated = transform(current.masterDnsConfig).copy(
+                profileId = preset.id,
+                profileName = preset.displayName
+            )
+            val nextCatalog = current.profileCatalog.withUpdatedProfile(preset, updated)
+            store.saveCatalog(nextCatalog)
             val validation = MasterDnsConfigRules.validate(updated, current.localVpnConfig)
-            current.copy(masterDnsConfig = updated, validationErrors = validation.errors)
+            current.copy(profileCatalog = nextCatalog, validationErrors = validation.errors)
+        }
+    }
+
+    fun updatePacketDuplication(packetCount: Int, setupCount: Int) {
+        val safeNormal = packetCount.coerceIn(
+            MasterDnsConfigRules.MIN_PACKET_DUPLICATION,
+            MasterDnsConfigRules.MAX_PACKET_DUPLICATION
+        )
+        val safeSetup = setupCount.coerceIn(safeNormal, MasterDnsConfigRules.MAX_SETUP_PACKET_DUPLICATION)
+        updateMasterDnsConfig {
+            it.copy(
+                packetDuplicationCount = safeNormal,
+                setupPacketDuplicationCount = safeSetup
+            )
+        }
+        updateActiveTelemetry { snap ->
+            snap.copy(
+                requestedPacketDuplication = safeNormal,
+                requestedSetupDuplication = safeSetup,
+                effectivePacketDuplication = _uiState.value.serverMaxPacketDuplication?.let { minOf(safeNormal, it) } ?: safeNormal,
+                effectiveSetupDuplication = _uiState.value.serverMaxSetupDuplication?.let { minOf(safeSetup, it) } ?: safeSetup
+            )
         }
     }
 

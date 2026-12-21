@@ -251,7 +251,8 @@ private fun MasterDnsApp(
                             onDisconnectClick = { viewModel.disconnect() },
                             onRefreshReadiness = { viewModel.refreshReadiness() },
                             onOpenConfigTab = { navigateTo(ConfigRoute) },
-                            onOpenCodecTab = { navigateTo(CodecRoute) }
+                            onOpenCodecTab = { navigateTo(CodecRoute) },
+                            onSelectPreset = { viewModel.selectPreset(it) }
                         )
                     }
                     composable<ConfigRoute> {

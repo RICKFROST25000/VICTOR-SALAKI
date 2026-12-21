@@ -3,20 +3,86 @@ package com.example.slipstream.core.config
 import kotlinx.serialization.Serializable
 
 /**
+ * Severity levels for structured MasterDnsVPN + HEV error events.
+ */
+@Serializable
+enum class ErrorSeverity(val label: String) {
+    INFO("INFO"),
+    WARNING("WARNING"),
+    ERROR("ERROR"),
+    CRITICAL("CRITICAL")
+}
+
+/**
  * Machine-readable error classifications for MasterDnsVPN + HEV orchestration and diagnostics.
  */
 @Serializable
-enum class TunnelErrorCode(val label: String) {
-    DNS_FAILURE("DNS_FAILURE"),
-    ENCRYPTION_MISMATCH("ENCRYPTION_MISMATCH"),
-    SESSION_TIMEOUT("SESSION_TIMEOUT"),
-    NETWORK_CHANGED("NETWORK_CHANGED"),
-    RESOLVER_UNAVAILABLE("RESOLVER_UNAVAILABLE"),
-    SOCKS5_FAILURE("SOCKS5_FAILURE"),
-    TUNNEL_PROCESS_FAILURE("TUNNEL_PROCESS_FAILURE"),
-    SOCKS5_UNAVAILABLE("SOCKS5_UNAVAILABLE"),
-    HEV_START_FAILED("HEV_START_FAILED"),
-    MASTERDNSVPN_PROCESS_FAILED("MASTERDNSVPN_PROCESS_FAILED");
+enum class TunnelErrorCode(
+    val label: String,
+    val severity: ErrorSeverity,
+    val explanation: String,
+    val recommendedAction: String
+) {
+    DNS_FAILURE(
+        label = "DNS_FAILURE",
+        severity = ErrorSeverity.ERROR,
+        explanation = "DNS query or domain resolution failed during tunnel signaling.",
+        recommendedAction = "Verify tunnel domains and reachable UDP/53 resolvers."
+    ),
+    ENCRYPTION_MISMATCH(
+        label = "ENCRYPTION_MISMATCH",
+        severity = ErrorSeverity.CRITICAL,
+        explanation = "Encryption method or key does not match the remote MasterDnsVPN VPS.",
+        recommendedAction = "Match DATA_ENCRYPTION_METHOD and ENCRYPTION_KEY with the VPS."
+    ),
+    SESSION_TIMEOUT(
+        label = "SESSION_TIMEOUT",
+        severity = ErrorSeverity.WARNING,
+        explanation = "Timed out waiting for a valid session handshake from the VPS.",
+        recommendedAction = "Check resolver health, firewall rules, and VPS process status."
+    ),
+    NETWORK_CHANGED(
+        label = "NETWORK_CHANGED",
+        severity = ErrorSeverity.WARNING,
+        explanation = "Underlying Android network transport changed or dropped.",
+        recommendedAction = "Wait for validated network and let auto-recovery reconnect."
+    ),
+    RESOLVER_UNAVAILABLE(
+        label = "RESOLVER_UNAVAILABLE",
+        severity = ErrorSeverity.ERROR,
+        explanation = "No configured DNS resolver is currently reachable or passing tunnel checks.",
+        recommendedAction = "Run resolver diagnostics and add a working resolver."
+    ),
+    SOCKS5_FAILURE(
+        label = "SOCKS5_FAILURE",
+        severity = ErrorSeverity.ERROR,
+        explanation = "Local SOCKS5 listener failed handshake, auth, or forwarding checks.",
+        recommendedAction = "Check LISTEN_IP/LISTEN_PORT conflicts and SOCKS5 credentials."
+    ),
+    TUNNEL_PROCESS_FAILURE(
+        label = "TUNNEL_PROCESS_FAILURE",
+        severity = ErrorSeverity.CRITICAL,
+        explanation = "MasterDnsVPN client process failed to launch or terminated unexpectedly.",
+        recommendedAction = "Review config validation and packaged native executable."
+    ),
+    SOCKS5_UNAVAILABLE(
+        label = "SOCKS5_UNAVAILABLE",
+        severity = ErrorSeverity.ERROR,
+        explanation = "Local MasterDnsVPN SOCKS5 endpoint is not accepting connections.",
+        recommendedAction = "Confirm MasterDnsVPN is running on the configured loopback port."
+    ),
+    HEV_START_FAILED(
+        label = "HEV_START_FAILED",
+        severity = ErrorSeverity.CRITICAL,
+        explanation = "HEV TUN-to-SOCKS5 native service failed to establish forwarding.",
+        recommendedAction = "Verify libhev-socks5-tunnel.so packaging and VPN consent."
+    ),
+    MASTERDNSVPN_PROCESS_FAILED(
+        label = "MASTERDNSVPN_PROCESS_FAILED",
+        severity = ErrorSeverity.CRITICAL,
+        explanation = "MasterDnsVPN native binary is missing, invalid, or exited with an error.",
+        recommendedAction = "Verify ABI binary packaging and inspect runtime logs."
+    );
 
     companion object {
         fun fromWireCode(raw: String): TunnelErrorCode? = when (raw.trim().uppercase()) {
@@ -32,6 +98,33 @@ enum class TunnelErrorCode(val label: String) {
             "MASTERDNSVPN_PROCESS_FAILURE" -> MASTERDNSVPN_PROCESS_FAILED
             else -> null
         }
+    }
+}
+
+/**
+ * The exact three VPN profiles supported by the application.
+ * All three default to PACKET_DUPLICATION_COUNT = 4 and SETUP_PACKET_DUPLICATION_COUNT = 4.
+ * High Speed is the default selected profile when no saved selection exists.
+ */
+@Serializable
+enum class VpnProfilePreset(
+    val id: String,
+    val displayName: String,
+    val defaultPacketDuplication: Int = MasterDnsConfigRules.DEFAULT_PACKET_DUPLICATION,
+    val defaultSetupPacketDuplication: Int = MasterDnsConfigRules.DEFAULT_SETUP_PACKET_DUPLICATION
+) {
+    BALANCED("balanced", "Balanced"),
+    HIGH_SPEED("high_speed", "High Speed"),
+    HIGH_RELIABILITY("high_reliability", "High Reliability");
+
+    companion object {
+        val DEFAULT: VpnProfilePreset = HIGH_SPEED
+
+        fun fromId(raw: String?): VpnProfilePreset? =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) }
+
+        fun fromIdOrDefault(raw: String?): VpnProfilePreset =
+            fromId(raw) ?: DEFAULT
     }
 }
 
@@ -146,12 +239,14 @@ enum class MasterDnsLogLevel(val tomlValue: String) {
 }
 
 /**
- * Upstream MasterDnsVPN client configuration (`client_config.toml` + `client_resolvers.txt`).
- * Configured exclusively for the single active **High Speed** profile (`1/2` packet duplication).
+ * Upstream MasterDnsVPN client configuration (`client_config.toml` + `client_resolvers.txt`)
+ * bound to one of the exact three profiles (`Balanced`, `High Speed`, `High Reliability`).
+ * Defaults to `PACKET_DUPLICATION_COUNT = 4` and `SETUP_PACKET_DUPLICATION_COUNT = 4`.
  */
 @Serializable
 data class MasterDnsConfig(
-    val profileName: String = MasterDnsConfigRules.HIGH_SPEED_PROFILE_NAME,
+    val profileId: String = VpnProfilePreset.DEFAULT.id,
+    val profileName: String = VpnProfilePreset.DEFAULT.displayName,
     val domains: List<String> = listOf("v.example.com"),
     val resolvers: List<ResolverSpec> = listOf(
         ResolverSpec(id = "res-1", host = "1.1.1.1", port = 53, family = AddressFamily.V4),
@@ -163,11 +258,53 @@ data class MasterDnsConfig(
     val downloadCompression: MasterDnsCompression = MasterDnsCompression.OFF,
     val resolverBalancingStrategy: ResolverBalancingStrategy = ResolverBalancingStrategy.COMMON_SCORE_RANKING,
     val logLevel: MasterDnsLogLevel = MasterDnsLogLevel.INFO,
-    val packetDuplicationCount: Int = MasterDnsConfigRules.HIGH_SPEED_PACKET_DUPLICATION,
-    val setupPacketDuplicationCount: Int = MasterDnsConfigRules.HIGH_SPEED_SETUP_DUPLICATION,
+    val packetDuplicationCount: Int = MasterDnsConfigRules.DEFAULT_PACKET_DUPLICATION,
+    val setupPacketDuplicationCount: Int = MasterDnsConfigRules.DEFAULT_SETUP_PACKET_DUPLICATION,
     val adaptiveDuplicationEnabled: Boolean = false,
     val autoReconnectOnNetworkChange: Boolean = true
 )
+
+/**
+ * Holds strictly the three independent VPN profiles and the active selection.
+ * Unknown profile IDs are rejected; no fourth profile can ever be added.
+ */
+@Serializable
+data class ProfileCatalog(
+    val activeProfileId: String = VpnProfilePreset.DEFAULT.id,
+    val profiles: Map<String, MasterDnsConfig> = MasterDnsConfigRules.defaultProfilesMap()
+) {
+    val activePreset: VpnProfilePreset
+        get() = VpnProfilePreset.fromIdOrDefault(activeProfileId)
+
+    val activeConfig: MasterDnsConfig
+        get() = profileFor(activePreset)
+
+    fun profileFor(preset: VpnProfilePreset): MasterDnsConfig =
+        (profiles[preset.id] ?: MasterDnsConfigRules.defaultConfigFor(preset))
+            .copy(profileId = preset.id, profileName = preset.displayName)
+
+    fun withActivePreset(preset: VpnProfilePreset): ProfileCatalog =
+        sanitized().copy(activeProfileId = preset.id)
+
+    fun withUpdatedProfile(preset: VpnProfilePreset, config: MasterDnsConfig): ProfileCatalog {
+        val next = sanitized().profiles.toMutableMap()
+        next[preset.id] = config.copy(profileId = preset.id, profileName = preset.displayName)
+        return copy(activeProfileId = activePreset.id, profiles = next)
+    }
+
+    /** Guarantees the map contains strictly the 3 canonical profile entries with matching IDs/names. */
+    fun sanitized(): ProfileCatalog {
+        val clean = VpnProfilePreset.entries.associate { preset ->
+            val existing = profiles[preset.id]
+            preset.id to (existing ?: MasterDnsConfigRules.defaultConfigFor(preset))
+                .copy(profileId = preset.id, profileName = preset.displayName)
+        }
+        return ProfileCatalog(
+            activeProfileId = activePreset.id,
+            profiles = clean
+        )
+    }
+}
 
 /**
  * Local Android VpnService + HEV SOCKS5 Tunnel settings.
@@ -192,19 +329,21 @@ data class MasterDnsValidationResult(
 object MasterDnsConfigRules {
     const val DEFAULT_SOCKS_HOST = "127.0.0.1"
     const val DEFAULT_SOCKS_PORT = 18000
-    const val HIGH_SPEED_PROFILE_ID = "high_speed"
-    const val HIGH_SPEED_PROFILE_NAME = "High Speed"
-    const val HIGH_SPEED_PACKET_DUPLICATION = 1
-    const val HIGH_SPEED_SETUP_DUPLICATION = 2
+    const val DEFAULT_PACKET_DUPLICATION = 4
+    const val DEFAULT_SETUP_PACKET_DUPLICATION = 4
     const val MIN_PACKET_DUPLICATION = 1
     const val MAX_PACKET_DUPLICATION = 10
     const val MAX_SETUP_PACKET_DUPLICATION = 12
 
-    fun highSpeedConfig(): MasterDnsConfig = MasterDnsConfig(
-        profileName = HIGH_SPEED_PROFILE_NAME,
-        packetDuplicationCount = HIGH_SPEED_PACKET_DUPLICATION,
-        setupPacketDuplicationCount = HIGH_SPEED_SETUP_DUPLICATION
+    fun defaultConfigFor(preset: VpnProfilePreset): MasterDnsConfig = MasterDnsConfig(
+        profileId = preset.id,
+        profileName = preset.displayName,
+        packetDuplicationCount = preset.defaultPacketDuplication,
+        setupPacketDuplicationCount = preset.defaultSetupPacketDuplication
     )
+
+    fun defaultProfilesMap(): Map<String, MasterDnsConfig> =
+        VpnProfilePreset.entries.associate { preset -> preset.id to defaultConfigFor(preset) }
 
     fun normalizeDomain(input: String): Result<String> {
         val trimmed = input.trim().trimEnd('.')
@@ -402,7 +541,7 @@ object MasterDnsConfigRules {
 
         return buildString {
             appendLine("# Generated for upstream masterdnsvpn-client (-config client_config.toml)")
-            appendLine("# Profile: $HIGH_SPEED_PROFILE_NAME ($HIGH_SPEED_PROFILE_ID)")
+            appendLine("# Profile: ${config.profileName} (${config.profileId})")
             appendLine("DOMAINS = [$domainList]")
             appendLine("PROTOCOL_TYPE = \"SOCKS5\"")
             appendLine("LISTEN_IP = ${tomlString(vpnConfig.localSocksHost.ifBlank { DEFAULT_SOCKS_HOST })}")

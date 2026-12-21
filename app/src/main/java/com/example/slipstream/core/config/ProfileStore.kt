@@ -9,8 +9,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
 /**
- * Pure JSON codec for the single **High Speed** profile (`PACKET_DUPLICATION_COUNT = 1`,
- * `SETUP_PACKET_DUPLICATION_COUNT = 2`), its telemetry snapshot, and resolver history.
+ * Pure JSON codec for the exact three independent VPN profiles
+ * (`Balanced`, `High Speed`, `High Reliability`, all defaulting to `4/4`),
+ * their independent telemetry snapshots, and historical resolver diagnostics.
  */
 object ProfileStoreCodec {
     private val json = Json {
@@ -18,67 +19,107 @@ object ProfileStoreCodec {
         encodeDefaults = true
     }
 
+    private val telemetryMapSerializer = MapSerializer(
+        String.serializer(),
+        ProfileTelemetrySnapshot.serializer()
+    )
+
     private val resolverHistorySerializer = MapSerializer(
         String.serializer(),
         ResolverHealthRecord.serializer()
     )
 
-    fun defaultTelemetry(): ProfileTelemetrySnapshot = ProfileTelemetrySnapshot(
-        profileId = MasterDnsConfigRules.HIGH_SPEED_PROFILE_ID,
-        requestedPacketDuplication = MasterDnsConfigRules.HIGH_SPEED_PACKET_DUPLICATION,
-        requestedSetupDuplication = MasterDnsConfigRules.HIGH_SPEED_SETUP_DUPLICATION,
-        effectivePacketDuplication = MasterDnsConfigRules.HIGH_SPEED_PACKET_DUPLICATION,
-        effectiveSetupDuplication = MasterDnsConfigRules.HIGH_SPEED_SETUP_DUPLICATION
+    fun defaultCatalog(): ProfileCatalog = ProfileCatalog(
+        activeProfileId = VpnProfilePreset.DEFAULT.id,
+        profiles = MasterDnsConfigRules.defaultProfilesMap()
     )
 
-    fun encodeConfig(config: MasterDnsConfig): String =
-        json.encodeToString(MasterDnsConfig.serializer(), enforceHighSpeedIdentity(config))
+    fun defaultTelemetryMap(): Map<String, ProfileTelemetrySnapshot> =
+        VpnProfilePreset.entries.associate { preset ->
+            preset.id to ProfileTelemetrySnapshot(
+                profileId = preset.id,
+                requestedPacketDuplication = preset.defaultPacketDuplication,
+                requestedSetupDuplication = preset.defaultSetupPacketDuplication,
+                effectivePacketDuplication = preset.defaultPacketDuplication,
+                effectiveSetupDuplication = preset.defaultSetupPacketDuplication
+            )
+        }
 
-    fun decodeConfig(raw: String?): MasterDnsConfig {
-        if (raw.isNullOrBlank()) return MasterDnsConfigRules.highSpeedConfig()
-        val parsed = runCatching { json.decodeFromString<MasterDnsConfig>(raw) }.getOrNull()
-            ?: return MasterDnsConfigRules.highSpeedConfig()
-        return enforceHighSpeedIdentity(parsed)
+    fun encodeCatalog(catalog: ProfileCatalog): String =
+        json.encodeToString(ProfileCatalog.serializer(), catalog.sanitized())
+
+    fun decodeCatalog(raw: String?): ProfileCatalog {
+        if (raw.isNullOrBlank()) return defaultCatalog()
+        val parsed = runCatching { json.decodeFromString<ProfileCatalog>(raw) }.getOrNull()
+            ?: return defaultCatalog()
+        return parsed.sanitized()
     }
 
     /**
-     * Migrates any legacy multi-profile `masterdns_profile_catalog_v2` payload by preserving
-     * domains/resolvers/encryption from `high_speed` (or the previous active profile) while
-     * locking profile identity and duplication defaults to **High Speed (1 / 2)**.
+     * Safely migrates legacy single-profile (`high_speed_config_v3`) or 6-profile
+     * (`masterdns_profile_catalog_v2`) payloads into the strict 3-profile catalog
+     * while enforcing `4/4` initial duplication defaults on all three profiles.
      */
-    fun migrateLegacyCatalog(rawCatalog: String?): MasterDnsConfig? {
+    fun migrateLegacySingleConfig(raw: String?): ProfileCatalog? {
+        if (raw.isNullOrBlank()) return null
+        val decoded = runCatching { json.decodeFromString<MasterDnsConfig>(raw) }.getOrNull() ?: return null
+        val baseProfiles = VpnProfilePreset.entries.associate { preset ->
+            preset.id to decoded.copy(
+                profileId = preset.id,
+                profileName = preset.displayName,
+                packetDuplicationCount = MasterDnsConfigRules.DEFAULT_PACKET_DUPLICATION,
+                setupPacketDuplicationCount = MasterDnsConfigRules.DEFAULT_SETUP_PACKET_DUPLICATION
+            )
+        }
+        return ProfileCatalog(
+            activeProfileId = VpnProfilePreset.DEFAULT.id,
+            profiles = baseProfiles
+        )
+    }
+
+    fun migrateLegacySixProfileCatalog(rawCatalog: String?): ProfileCatalog? {
         if (rawCatalog.isNullOrBlank()) return null
         val root = runCatching { json.parseToJsonElement(rawCatalog).jsonObject }.getOrNull() ?: return null
-        val profiles = runCatching { root["profiles"]?.jsonObject }.getOrNull() ?: return null
-        val activeId = runCatching { root["activePresetId"]?.toString()?.trim('"') }.getOrNull()
-        val chosen = profiles[MasterDnsConfigRules.HIGH_SPEED_PROFILE_ID]
-            ?: activeId?.let { profiles[it] }
-            ?: profiles.values.firstOrNull()
-            ?: return null
-        val decoded = runCatching { json.decodeFromString<MasterDnsConfig>(chosen.toString()) }.getOrNull()
-            ?: return null
-        return enforceHighSpeedIdentity(decoded)
+        val rawProfiles = runCatching { root["profiles"]?.jsonObject }.getOrNull() ?: return null
+        val rawActiveId = runCatching { root["activePresetId"]?.toString()?.trim('"') }.getOrNull()
+        val activePreset = VpnProfilePreset.fromIdOrDefault(rawActiveId)
+        val migrated = VpnProfilePreset.entries.associate { preset ->
+            val entry = rawProfiles[preset.id]
+            val parsed = entry?.let {
+                runCatching { json.decodeFromString<MasterDnsConfig>(it.toString()) }.getOrNull()
+            }
+            val cfg = (parsed ?: MasterDnsConfigRules.defaultConfigFor(preset)).copy(
+                profileId = preset.id,
+                profileName = preset.displayName,
+                packetDuplicationCount = MasterDnsConfigRules.DEFAULT_PACKET_DUPLICATION,
+                setupPacketDuplicationCount = MasterDnsConfigRules.DEFAULT_SETUP_PACKET_DUPLICATION
+            )
+            preset.id to cfg
+        }
+        return ProfileCatalog(activeProfileId = activePreset.id, profiles = migrated)
     }
 
-    fun enforceHighSpeedIdentity(config: MasterDnsConfig): MasterDnsConfig = config.copy(
-        profileName = MasterDnsConfigRules.HIGH_SPEED_PROFILE_NAME,
-        packetDuplicationCount = MasterDnsConfigRules.HIGH_SPEED_PACKET_DUPLICATION,
-        setupPacketDuplicationCount = MasterDnsConfigRules.HIGH_SPEED_SETUP_DUPLICATION
-    )
+    fun encodeTelemetryMap(map: Map<String, ProfileTelemetrySnapshot>): String =
+        json.encodeToString(telemetryMapSerializer, sanitizeTelemetryMap(map))
 
-    fun encodeTelemetry(snapshot: ProfileTelemetrySnapshot): String =
-        json.encodeToString(
-            ProfileTelemetrySnapshot.serializer(),
-            snapshot.copy(profileId = MasterDnsConfigRules.HIGH_SPEED_PROFILE_ID)
-        )
-
-    fun decodeTelemetry(raw: String?): ProfileTelemetrySnapshot {
-        if (raw.isNullOrBlank()) return defaultTelemetry()
-        val parsed = runCatching {
-            json.decodeFromString(ProfileTelemetrySnapshot.serializer(), raw)
-        }.getOrNull() ?: return defaultTelemetry()
-        return parsed.copy(profileId = MasterDnsConfigRules.HIGH_SPEED_PROFILE_ID)
+    fun decodeTelemetryMap(raw: String?): Map<String, ProfileTelemetrySnapshot> {
+        if (raw.isNullOrBlank()) return defaultTelemetryMap()
+        val parsed = runCatching { json.decodeFromString(telemetryMapSerializer, raw) }.getOrNull()
+            ?: return defaultTelemetryMap()
+        return sanitizeTelemetryMap(parsed)
     }
+
+    fun sanitizeTelemetryMap(map: Map<String, ProfileTelemetrySnapshot>): Map<String, ProfileTelemetrySnapshot> =
+        VpnProfilePreset.entries.associate { preset ->
+            val existing = map[preset.id]
+            preset.id to (existing?.copy(profileId = preset.id) ?: ProfileTelemetrySnapshot(
+                profileId = preset.id,
+                requestedPacketDuplication = preset.defaultPacketDuplication,
+                requestedSetupDuplication = preset.defaultSetupPacketDuplication,
+                effectivePacketDuplication = preset.defaultPacketDuplication,
+                effectiveSetupDuplication = preset.defaultSetupPacketDuplication
+            ))
+        }
 
     fun encodeResolverHistory(map: Map<String, ResolverHealthRecord>): String =
         json.encodeToString(resolverHistorySerializer, map)
@@ -92,7 +133,7 @@ object ProfileStoreCodec {
 }
 
 /**
- * Persists the single **High Speed** MasterDnsVPN profile, its telemetry snapshot,
+ * Persists the exact three independent MasterDnsVPN profiles, their independent telemetry maps,
  * historical resolver diagnostics, and separate LocalVpnConfig (HEV/VpnService).
  */
 class ProfileStore(context: Context) {
@@ -102,20 +143,21 @@ class ProfileStore(context: Context) {
         encodeDefaults = true
     }
 
-    fun loadMasterDnsConfig(): MasterDnsConfig {
-        val singleRaw = prefs.getString(KEY_HIGH_SPEED_CONFIG, null)
-        if (!singleRaw.isNullOrBlank()) {
-            return ProfileStoreCodec.decodeConfig(singleRaw)
+    fun loadCatalog(): ProfileCatalog {
+        val raw = prefs.getString(KEY_THREE_PROFILE_CATALOG, null)
+        if (!raw.isNullOrBlank()) {
+            return ProfileStoreCodec.decodeCatalog(raw)
         }
-        val migrated = ProfileStoreCodec.migrateLegacyCatalog(prefs.getString(KEY_LEGACY_CATALOG, null))
-            ?: prefs.getString(KEY_LEGACY_SINGLE_CONFIG, null)?.let { ProfileStoreCodec.decodeConfig(it) }
-            ?: MasterDnsConfigRules.highSpeedConfig()
-        saveMasterDnsConfig(migrated)
+        val migrated = ProfileStoreCodec.migrateLegacySingleConfig(prefs.getString(KEY_LEGACY_HIGH_SPEED, null))
+            ?: ProfileStoreCodec.migrateLegacySixProfileCatalog(prefs.getString(KEY_LEGACY_SIX_CATALOG, null))
+            ?: ProfileStoreCodec.migrateLegacySingleConfig(prefs.getString(KEY_LEGACY_SINGLE_CONFIG, null))
+            ?: ProfileStoreCodec.defaultCatalog()
+        saveCatalog(migrated)
         return migrated
     }
 
-    fun saveMasterDnsConfig(config: MasterDnsConfig) {
-        prefs.edit().putString(KEY_HIGH_SPEED_CONFIG, ProfileStoreCodec.encodeConfig(config)).apply()
+    fun saveCatalog(catalog: ProfileCatalog) {
+        prefs.edit().putString(KEY_THREE_PROFILE_CATALOG, ProfileStoreCodec.encodeCatalog(catalog)).apply()
     }
 
     fun loadLocalVpnConfig(): LocalVpnConfig {
@@ -129,11 +171,11 @@ class ProfileStore(context: Context) {
         prefs.edit().putString(KEY_LOCAL_VPN_CONFIG, encoded).apply()
     }
 
-    fun loadTelemetry(): ProfileTelemetrySnapshot =
-        ProfileStoreCodec.decodeTelemetry(prefs.getString(KEY_HIGH_SPEED_TELEMETRY, null))
+    fun loadTelemetryMap(): Map<String, ProfileTelemetrySnapshot> =
+        ProfileStoreCodec.decodeTelemetryMap(prefs.getString(KEY_THREE_PROFILE_TELEMETRY, null))
 
-    fun saveTelemetry(snapshot: ProfileTelemetrySnapshot) {
-        prefs.edit().putString(KEY_HIGH_SPEED_TELEMETRY, ProfileStoreCodec.encodeTelemetry(snapshot)).apply()
+    fun saveTelemetryMap(map: Map<String, ProfileTelemetrySnapshot>) {
+        prefs.edit().putString(KEY_THREE_PROFILE_TELEMETRY, ProfileStoreCodec.encodeTelemetryMap(map)).apply()
     }
 
     fun loadResolverHistory(): Map<String, ResolverHealthRecord> =
@@ -145,11 +187,12 @@ class ProfileStore(context: Context) {
 
     private companion object {
         const val PREFS_NAME = "masterdnsvpn_profiles"
-        const val KEY_HIGH_SPEED_CONFIG = "high_speed_config_v3"
-        const val KEY_LEGACY_CATALOG = "masterdns_profile_catalog_v2"
+        const val KEY_THREE_PROFILE_CATALOG = "three_profile_catalog_v4"
+        const val KEY_LEGACY_HIGH_SPEED = "high_speed_config_v3"
+        const val KEY_LEGACY_SIX_CATALOG = "masterdns_profile_catalog_v2"
         const val KEY_LEGACY_SINGLE_CONFIG = "masterdns_config_v1"
         const val KEY_LOCAL_VPN_CONFIG = "local_vpn_config_v2"
-        const val KEY_HIGH_SPEED_TELEMETRY = "high_speed_telemetry_v2"
+        const val KEY_THREE_PROFILE_TELEMETRY = "three_profile_telemetry_v4"
         const val KEY_RESOLVER_HISTORY = "resolver_history_v1"
     }
 }

@@ -1,6 +1,7 @@
 package com.example.slipstream.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +34,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.slipstream.core.config.ResolverHealth
 import com.example.slipstream.core.config.ResolverPolicyEngine
-import com.example.slipstream.core.engine.ResolverCompatibility
+import com.example.slipstream.core.config.VpnProfilePreset
+import com.example.slipstream.core.engine.ProfileTelemetrySnapshot
+import com.example.slipstream.core.engine.ResolverHealthState
 import com.example.slipstream.ui.AppStateViewModel
 import com.example.slipstream.ui.LogLevel
 import com.example.slipstream.ui.MainUiState
@@ -74,7 +78,10 @@ fun EngineScreen(
     var cwndKb by rememberSaveable { mutableFloatStateOf(24f) }
 
     var logFilter by rememberSaveable { mutableStateOf<LogLevel?>(null) }
-    val inspectedStats = state.telemetry
+    var inspectedPresetId by rememberSaveable { mutableStateOf(state.activePreset.id) }
+    val inspectedPreset = VpnProfilePreset.fromIdOrDefault(inspectedPresetId)
+    val inspectedStats = state.telemetryByProfile[inspectedPreset.id]
+        ?: ProfileTelemetrySnapshot(profileId = inspectedPreset.id)
 
     val rttUs = (rttMs * 1000f).toDouble()
     val lossRatio = (lossPercent / 100f).toDouble()
@@ -111,14 +118,29 @@ fun EngineScreen(
     ) {
         item { Spacer(modifier = Modifier.height(4.dp)) }
 
-        // High Speed Telemetry Viewer
+        // Independent Three-Profile Telemetry Viewer
         item {
             val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.US) }
             TelemetryCard {
                 SectionHeader(
-                    "High Speed Telemetry",
-                    "Structured runtime metrics for the active High Speed profile"
+                    "Independent Profile Telemetry",
+                    "Historical metrics isolated across Balanced, High Speed, and High Reliability"
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VpnProfilePreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = inspectedPreset == preset,
+                            onClick = { inspectedPresetId = preset.id },
+                            label = { Text(preset.displayName, maxLines = 1) },
+                            modifier = Modifier.testTag("stats_preset_${preset.id}")
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MetricChip(
                         label = "STATUS",
@@ -148,9 +170,18 @@ fun EngineScreen(
                     )
                 }
                 Text(
-                    text = "Up ${inspectedStats.uploadBps} B/s (${inspectedStats.totalUploadBytes} B) · Down ${inspectedStats.downloadBps} B/s (${inspectedStats.totalDownloadBytes} B)\n" +
-                        "Packets: orig ${inspectedStats.originalPackets}, copies ${inspectedStats.transmittedCopies}, retrans ${inspectedStats.retransmissions}, overhead ${String.format(Locale.US, "%.1f%%", inspectedStats.estimatedDuplicationOverheadRatio * 100.0)}\n" +
-                        "Reconnects: ${inspectedStats.reconnectionCount} · Last OK: ${inspectedStats.lastSuccessfulConnectionMs?.let { timeFmt.format(Date(it)) } ?: "—"} · Last recovery: ${inspectedStats.lastNetworkRecoveryMs?.let { timeFmt.format(Date(it)) } ?: "—"}",
+                    text = "Connection: uptime ${inspectedStats.uptimeSeconds}s · total ${inspectedStats.totalConnectionDurationSeconds}s · " +
+                        "start ${inspectedStats.connectionStartTimeMs?.let { timeFmt.format(Date(it)) } ?: "—"} · " +
+                        "last OK ${inspectedStats.lastSuccessfulConnectionMs?.let { timeFmt.format(Date(it)) } ?: "—"}\n" +
+                        "Resolver: ${inspectedStats.activeResolver ?: "Unavailable"} (${inspectedStats.resolverHealthLabel}) · " +
+                        "fails ${inspectedStats.resolverFailureCount} · recovery ${inspectedStats.resolverRecoveryTimeMs?.let { "${it}ms" } ?: "—"}\n" +
+                        "Traffic Up: cur ${inspectedStats.uploadBps?.let { "$it B/s" } ?: "Unavailable"} / avg ${inspectedStats.avgUploadBps?.let { "$it B/s" } ?: "—"} / peak ${inspectedStats.peakUploadBps?.let { "$it B/s" } ?: "—"} / total ${inspectedStats.totalUploadBytes?.let { "$it B" } ?: "—"}\n" +
+                        "Traffic Down: cur ${inspectedStats.downloadBps?.let { "$it B/s" } ?: "Unavailable"} / avg ${inspectedStats.avgDownloadBps?.let { "$it B/s" } ?: "—"} / peak ${inspectedStats.peakDownloadBps?.let { "$it B/s" } ?: "—"} / total ${inspectedStats.totalDownloadBytes?.let { "$it B" } ?: "—"}\n" +
+                        "Packets: orig ${inspectedStats.originalPackets ?: "—"}, copies ${inspectedStats.transmittedCopies ?: "—"}, retrans ${inspectedStats.retransmissions ?: "—"}, " +
+                        "loss ${inspectedStats.resolverPacketLossRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "—"}, " +
+                        "overhead ${inspectedStats.estimatedDuplicationOverheadRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "Unavailable"}\n" +
+                        "Recovery: attempts ${inspectedStats.totalReconnectAttempts}, ok ${inspectedStats.successfulReconnections}, failed ${inspectedStats.failedReconnections}, " +
+                        "avg ${inspectedStats.avgRecoveryTimeMs?.let { "${it}ms" } ?: "—"}, last ${inspectedStats.lastNetworkRecoveryReason ?: "—"}",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -163,7 +194,7 @@ fun EngineScreen(
             TelemetryCard {
                 SectionHeader(
                     "Resolver Diagnostics History",
-                    "Plain DNS replies (DNS Only) are strictly separated from verified tunnel sessions"
+                    "Ordinary DNS, tunnel initialization, and traffic forwarding are tracked separately"
                 )
                 if (records.isEmpty()) {
                     Text(
@@ -173,12 +204,11 @@ fun EngineScreen(
                     )
                 } else {
                     records.forEach { rec ->
-                        val pillAccent = when (rec.compatibility) {
-                            ResolverCompatibility.TUNNEL_VERIFIED -> EmeraldLink
-                            ResolverCompatibility.DNS_ONLY -> SignalCyan
-                            ResolverCompatibility.DEGRADED -> AmberPacing
-                            ResolverCompatibility.UNAVAILABLE -> SignalRose
-                            ResolverCompatibility.UNTESTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                        val pillAccent = when (rec.healthState) {
+                            ResolverHealthState.HEALTHY -> EmeraldLink
+                            ResolverHealthState.DEGRADED -> AmberPacing
+                            ResolverHealthState.UNAVAILABLE -> SignalRose
+                            ResolverHealthState.TESTING -> SignalCyan
                         }
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -196,13 +226,19 @@ fun EngineScreen(
                                         text = rec.resolverAddress,
                                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
                                     )
-                                    StatusPill(label = rec.compatibility.label.uppercase(), accent = pillAccent)
+                                    StatusPill(
+                                        label = "${rec.healthState.label.uppercase()} · ${rec.compatibility.label.uppercase()}",
+                                        accent = pillAccent
+                                    )
                                 }
                                 Text(
                                     text = "DNS: ${rec.dnsSuccessRate?.let { String.format(Locale.US, "%.0f%%", it * 100.0) } ?: "—"} · " +
+                                        "Init: ${rec.tunnelInitSuccessRate?.let { String.format(Locale.US, "%.0f%%", it * 100.0) } ?: "—"} · " +
+                                        "Fwd: ${if (rec.trafficForwardingOk) "OK" else "No"}\n" +
                                         "RTT avg/p95: ${rec.avgRttMs?.toInt() ?: "—"}/${rec.p95RttMs?.toInt() ?: "—"}ms · " +
                                         "Loss: ${rec.packetLossRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "—"} · " +
-                                        "MTU U/D: ${rec.uploadMtu ?: "—"}/${rec.downloadMtu ?: "—"}",
+                                        "MTU U/D: ${rec.uploadMtu ?: "—"}/${rec.downloadMtu ?: "—"} · " +
+                                        "Fails: ${rec.failureCount} · Rec: ${rec.recoveryTimeMs?.let { "${it}ms" } ?: "—"}",
                                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -397,27 +433,42 @@ fun EngineScreen(
                 color = ObsidianBg,
                 border = BorderStroke(1.dp, BorderSubtle)
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Text(
-                        text = entry.timestamp,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "[${entry.tag}]",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = accent
-                    )
-                    Text(
-                        text = entry.message,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = entry.timestamp,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = buildString {
+                                append("[${entry.tag}")
+                                entry.severity?.let { append(" · ${it.label}") }
+                                append("]")
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = accent
+                        )
+                        Text(
+                            text = entry.message,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    entry.recommendedAction?.let { action ->
+                        Text(
+                            text = "Action: $action",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }

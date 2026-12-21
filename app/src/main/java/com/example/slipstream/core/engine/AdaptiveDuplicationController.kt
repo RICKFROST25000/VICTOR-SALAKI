@@ -41,7 +41,8 @@ class AdaptiveDuplicationController(
         retransmissionRatio: Double,
         rttMs: Double,
         nowMs: Long,
-        supportsLiveUpdate: Boolean = false
+        supportsLiveUpdate: Boolean = false,
+        profileId: String = "high_speed"
     ): DuplicationAdjustmentEvent? {
         val safeMaxNormal = minOf(
             profileMaxNormal.coerceIn(MasterDnsConfigRules.MIN_PACKET_DUPLICATION, MasterDnsConfigRules.MAX_PACKET_DUPLICATION),
@@ -83,6 +84,7 @@ class AdaptiveDuplicationController(
             lastAdjustmentMs = nowMs
             return DuplicationAdjustmentEvent(
                 timestampMs = nowMs,
+                profileId = profileId,
                 reason = "Sustained loss/retransmission pressure (loss=%.1f%%, retrans=%.1f%%)".format(
                     lossRatio * 100.0,
                     retransmissionRatio * 100.0
@@ -105,6 +107,7 @@ class AdaptiveDuplicationController(
             lastAdjustmentMs = nowMs
             return DuplicationAdjustmentEvent(
                 timestampMs = nowMs,
+                profileId = profileId,
                 reason = "Stable recovery window (loss=%.1f%%, retrans=%.1f%%)".format(
                     lossRatio * 100.0,
                     retransmissionRatio * 100.0
