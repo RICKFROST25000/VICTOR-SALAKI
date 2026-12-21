@@ -6,6 +6,8 @@ import com.example.slipstream.core.config.LocalVpnConfig
 import com.example.slipstream.core.config.MasterDnsConfig
 import com.example.slipstream.core.config.MasterDnsConfigRules
 import com.example.slipstream.core.config.TunnelErrorCode
+import com.example.slipstream.core.engine.EngineEvent
+import com.example.slipstream.core.engine.EngineEventParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -42,7 +44,8 @@ data class ProcessStartError(
 class MasterDnsVPNProcessManager(
     private val context: Context,
     private val onLog: (isError: Boolean, line: String) -> Unit,
-    private val onUnexpectedExit: (exitCode: Int, classifiedError: TunnelErrorCode) -> Unit
+    private val onUnexpectedExit: (exitCode: Int, classifiedError: TunnelErrorCode) -> Unit,
+    private val onEngineEvent: (EngineEvent) -> Unit = {}
 ) {
     @Volatile private var process: Process? = null
     @Volatile private var logThread: Thread? = null
@@ -57,7 +60,9 @@ class MasterDnsVPNProcessManager(
     suspend fun startAndWaitSocks5(
         config: MasterDnsConfig,
         vpnConfig: LocalVpnConfig,
-        timeoutMs: Long = 10_000L
+        timeoutMs: Long = 10_000L,
+        overridePacketDuplication: Int? = null,
+        overrideSetupDuplication: Int? = null
     ): Result<Socks5ProbeResult> = withContext(Dispatchers.IO) {
         if (isRunning) {
             val probe = Socks5Probe.probeHandshake(
@@ -119,7 +124,13 @@ class MasterDnsVPNProcessManager(
                 )
             }
 
-            val (configFile, resolversFile) = writeRuntimeConfigFiles(context, config, vpnConfig)
+            val (configFile, resolversFile) = writeRuntimeConfigFiles(
+                context = context,
+                config = config,
+                vpnConfig = vpnConfig,
+                overridePacketDuplication = overridePacketDuplication,
+                overrideSetupDuplication = overrideSetupDuplication
+            )
             val args = buildClientArgs(
                 configFilePath = configFile.absolutePath,
                 resolversFilePath = resolversFile.absolutePath
@@ -145,6 +156,15 @@ class MasterDnsVPNProcessManager(
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         while (true) {
                             val raw = reader.readLine() ?: break
+                            val structured = EngineEventParser.parseLine(raw, encKey, socksPass)
+                            if (structured != null) {
+                                if (structured is EngineEvent.ErrorEvent) {
+                                    lastClassifiedError.compareAndSet(null, structured.code)
+                                    onLog(true, "[${structured.code.label}] ${structured.message}")
+                                }
+                                onEngineEvent(structured)
+                                continue
+                            }
                             val safeLine = MasterDnsConfigRules.redactSecrets(raw, encKey, socksPass)
                             val detected = MasterDnsConfigRules.classifyLogError(raw)
                             if (detected != null) {
@@ -283,7 +303,9 @@ class MasterDnsVPNProcessManager(
         fun writeRuntimeConfigFiles(
             context: Context,
             config: MasterDnsConfig,
-            vpnConfig: LocalVpnConfig
+            vpnConfig: LocalVpnConfig,
+            overridePacketDuplication: Int? = null,
+            overrideSetupDuplication: Int? = null
         ): Pair<File, File> {
             val dir = runtimeDir(context).apply {
                 if (!exists()) check(mkdirs()) { "Could not create MasterDnsVPN runtime directory" }
@@ -293,7 +315,13 @@ class MasterDnsVPNProcessManager(
 
             writePrivateFile(
                 configFile,
-                MasterDnsConfigRules.buildClientToml(config, vpnConfig, redactSecrets = false)
+                MasterDnsConfigRules.buildClientToml(
+                    config = config,
+                    vpnConfig = vpnConfig,
+                    redactSecrets = false,
+                    overridePacketDuplication = overridePacketDuplication,
+                    overrideSetupDuplication = overrideSetupDuplication
+                )
             )
             writePrivateFile(resolversFile, MasterDnsConfigRules.buildResolversTxt(config))
             return configFile to resolversFile

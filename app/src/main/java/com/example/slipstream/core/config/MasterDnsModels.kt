@@ -3,7 +3,7 @@ package com.example.slipstream.core.config
 import kotlinx.serialization.Serializable
 
 /**
- * Distinct error codes for MasterDnsVPN + HEV orchestration and diagnostics.
+ * Machine-readable error classifications for MasterDnsVPN + HEV orchestration and diagnostics.
  */
 @Serializable
 enum class TunnelErrorCode(val label: String) {
@@ -11,9 +11,67 @@ enum class TunnelErrorCode(val label: String) {
     ENCRYPTION_MISMATCH("ENCRYPTION_MISMATCH"),
     SESSION_TIMEOUT("SESSION_TIMEOUT"),
     NETWORK_CHANGED("NETWORK_CHANGED"),
+    RESOLVER_UNAVAILABLE("RESOLVER_UNAVAILABLE"),
+    SOCKS5_FAILURE("SOCKS5_FAILURE"),
+    TUNNEL_PROCESS_FAILURE("TUNNEL_PROCESS_FAILURE"),
     SOCKS5_UNAVAILABLE("SOCKS5_UNAVAILABLE"),
     HEV_START_FAILED("HEV_START_FAILED"),
-    MASTERDNSVPN_PROCESS_FAILED("MASTERDNSVPN_PROCESS_FAILED")
+    MASTERDNSVPN_PROCESS_FAILED("MASTERDNSVPN_PROCESS_FAILED");
+
+    companion object {
+        fun fromWireCode(raw: String): TunnelErrorCode? = when (raw.trim().uppercase()) {
+            "DNS_FAILURE" -> DNS_FAILURE
+            "ENCRYPTION_MISMATCH" -> ENCRYPTION_MISMATCH
+            "SESSION_TIMEOUT" -> SESSION_TIMEOUT
+            "NETWORK_CHANGED" -> NETWORK_CHANGED
+            "RESOLVER_UNAVAILABLE", "NO_HEALTHY_RESOLVER" -> RESOLVER_UNAVAILABLE
+            "SOCKS5_FAILURE" -> SOCKS5_FAILURE
+            "SOCKS5_UNAVAILABLE" -> SOCKS5_UNAVAILABLE
+            "TUNNEL_PROCESS_FAILURE" -> TUNNEL_PROCESS_FAILURE
+            "HEV_START_FAILED" -> HEV_START_FAILED
+            "MASTERDNSVPN_PROCESS_FAILURE" -> MASTERDNSVPN_PROCESS_FAILED
+            else -> null
+        }
+    }
+}
+
+/**
+ * Tracks requested client duplication counts against VPS-advertised session limits.
+ * Client duplication is strictly distinct from server-side `PACKET_BLOCK_CONTROL_DUPLICATION`.
+ */
+@Serializable
+data class DuplicationNegotiation(
+    val requestedNormal: Int,
+    val requestedSetup: Int,
+    val serverMaxNormal: Int? = null,
+    val serverMaxSetup: Int? = null
+) {
+    val effectiveNormal: Int
+        get() {
+            val req = requestedNormal.coerceIn(
+                MasterDnsConfigRules.MIN_PACKET_DUPLICATION,
+                MasterDnsConfigRules.MAX_PACKET_DUPLICATION
+            )
+            return serverMaxNormal?.let { max ->
+                req.coerceAtMost(max.coerceIn(MasterDnsConfigRules.MIN_PACKET_DUPLICATION, MasterDnsConfigRules.MAX_PACKET_DUPLICATION))
+            } ?: req
+        }
+
+    val effectiveSetup: Int
+        get() {
+            val req = requestedSetup.coerceIn(
+                MasterDnsConfigRules.MIN_PACKET_DUPLICATION,
+                MasterDnsConfigRules.MAX_SETUP_PACKET_DUPLICATION
+            )
+            val serverCap = serverMaxSetup?.coerceIn(
+                MasterDnsConfigRules.MIN_PACKET_DUPLICATION,
+                MasterDnsConfigRules.MAX_SETUP_PACKET_DUPLICATION
+            )
+            return serverCap?.let { req.coerceAtMost(it) } ?: req
+        }
+
+    val wasCapped: Boolean
+        get() = effectiveNormal < requestedNormal || effectiveSetup < requestedSetup
 }
 
 @Serializable
@@ -89,11 +147,11 @@ enum class MasterDnsLogLevel(val tomlValue: String) {
 
 /**
  * Upstream MasterDnsVPN client configuration (`client_config.toml` + `client_resolvers.txt`).
- * Defaults bind the local SOCKS5 proxy to `127.0.0.1:18000` for HEV.
+ * Configured exclusively for the single active **High Speed** profile (`1/2` packet duplication).
  */
 @Serializable
 data class MasterDnsConfig(
-    val profileName: String = "Primary VPS",
+    val profileName: String = MasterDnsConfigRules.HIGH_SPEED_PROFILE_NAME,
     val domains: List<String> = listOf("v.example.com"),
     val resolvers: List<ResolverSpec> = listOf(
         ResolverSpec(id = "res-1", host = "1.1.1.1", port = 53, family = AddressFamily.V4),
@@ -105,6 +163,9 @@ data class MasterDnsConfig(
     val downloadCompression: MasterDnsCompression = MasterDnsCompression.OFF,
     val resolverBalancingStrategy: ResolverBalancingStrategy = ResolverBalancingStrategy.COMMON_SCORE_RANKING,
     val logLevel: MasterDnsLogLevel = MasterDnsLogLevel.INFO,
+    val packetDuplicationCount: Int = MasterDnsConfigRules.HIGH_SPEED_PACKET_DUPLICATION,
+    val setupPacketDuplicationCount: Int = MasterDnsConfigRules.HIGH_SPEED_SETUP_DUPLICATION,
+    val adaptiveDuplicationEnabled: Boolean = false,
     val autoReconnectOnNetworkChange: Boolean = true
 )
 
@@ -131,6 +192,19 @@ data class MasterDnsValidationResult(
 object MasterDnsConfigRules {
     const val DEFAULT_SOCKS_HOST = "127.0.0.1"
     const val DEFAULT_SOCKS_PORT = 18000
+    const val HIGH_SPEED_PROFILE_ID = "high_speed"
+    const val HIGH_SPEED_PROFILE_NAME = "High Speed"
+    const val HIGH_SPEED_PACKET_DUPLICATION = 1
+    const val HIGH_SPEED_SETUP_DUPLICATION = 2
+    const val MIN_PACKET_DUPLICATION = 1
+    const val MAX_PACKET_DUPLICATION = 10
+    const val MAX_SETUP_PACKET_DUPLICATION = 12
+
+    fun highSpeedConfig(): MasterDnsConfig = MasterDnsConfig(
+        profileName = HIGH_SPEED_PROFILE_NAME,
+        packetDuplicationCount = HIGH_SPEED_PACKET_DUPLICATION,
+        setupPacketDuplicationCount = HIGH_SPEED_SETUP_DUPLICATION
+    )
 
     fun normalizeDomain(input: String): Result<String> {
         val trimmed = input.trim().trimEnd('.')
@@ -208,6 +282,17 @@ object MasterDnsConfigRules {
         return Result.success(port)
     }
 
+    fun validateDuplication(packetCount: Int, setupCount: Int): List<String> {
+        val errors = mutableListOf<String>()
+        if (packetCount !in MIN_PACKET_DUPLICATION..MAX_PACKET_DUPLICATION) {
+            errors.add("PACKET_DUPLICATION_COUNT must be between $MIN_PACKET_DUPLICATION and $MAX_PACKET_DUPLICATION")
+        }
+        if (setupCount !in packetCount..MAX_SETUP_PACKET_DUPLICATION) {
+            errors.add("SETUP_PACKET_DUPLICATION_COUNT must be between PACKET_DUPLICATION_COUNT ($packetCount) and $MAX_SETUP_PACKET_DUPLICATION")
+        }
+        return errors
+    }
+
     fun validate(config: MasterDnsConfig, vpnConfig: LocalVpnConfig): MasterDnsValidationResult {
         val errors = mutableListOf<String>()
         var code: TunnelErrorCode? = null
@@ -226,7 +311,7 @@ object MasterDnsConfigRules {
 
         if (config.resolvers.isEmpty()) {
             errors.add("At least one DNS resolver is required")
-            code = code ?: TunnelErrorCode.DNS_FAILURE
+            code = code ?: TunnelErrorCode.RESOLVER_UNAVAILABLE
         }
         val seenResolvers = mutableSetOf<String>()
         for (res in config.resolvers) {
@@ -235,6 +320,12 @@ object MasterDnsConfigRules {
                 errors.add("Duplicate resolver address: ${res.formatAddress()}")
                 code = code ?: TunnelErrorCode.DNS_FAILURE
             }
+        }
+
+        val dupErrors = validateDuplication(config.packetDuplicationCount, config.setupPacketDuplicationCount)
+        if (dupErrors.isNotEmpty()) {
+            errors.addAll(dupErrors)
+            code = code ?: TunnelErrorCode.TUNNEL_PROCESS_FAILURE
         }
 
         if (config.encryptionMethod != MasterDnsEncryptionMethod.NONE && config.encryptionKey.isBlank()) {
@@ -277,14 +368,16 @@ object MasterDnsConfigRules {
     }
 
     /**
-     * Generates an upstream-compatible `client_config.toml` using only verified
-     * `masterking32/MasterDnsVPN` configuration keys.
-     * Pass [redactSecrets] = true when displaying previews in the UI or copying diagnostics.
+     * Generates an upstream-compatible `client_config.toml` for the selected profile.
+     * Emits client-side `PACKET_DUPLICATION_COUNT` and `SETUP_PACKET_DUPLICATION_COUNT` only
+     * (distinct from server-side `PACKET_BLOCK_CONTROL_DUPLICATION`).
      */
     fun buildClientToml(
         config: MasterDnsConfig,
         vpnConfig: LocalVpnConfig,
-        redactSecrets: Boolean = false
+        redactSecrets: Boolean = false,
+        overridePacketDuplication: Int? = null,
+        overrideSetupDuplication: Int? = null
     ): String {
         val domainList = config.domains
             .map { normalizeDomain(it).getOrDefault(it.trim()) }
@@ -302,8 +395,14 @@ object MasterDnsConfigRules {
             else -> vpnConfig.socksPassword
         }
 
+        val packetDup = (overridePacketDuplication ?: config.packetDuplicationCount)
+            .coerceIn(MIN_PACKET_DUPLICATION, MAX_PACKET_DUPLICATION)
+        val setupDup = (overrideSetupDuplication ?: config.setupPacketDuplicationCount)
+            .coerceIn(packetDup, MAX_SETUP_PACKET_DUPLICATION)
+
         return buildString {
             appendLine("# Generated for upstream masterdnsvpn-client (-config client_config.toml)")
+            appendLine("# Profile: $HIGH_SPEED_PROFILE_NAME ($HIGH_SPEED_PROFILE_ID)")
             appendLine("DOMAINS = [$domainList]")
             appendLine("PROTOCOL_TYPE = \"SOCKS5\"")
             appendLine("LISTEN_IP = ${tomlString(vpnConfig.localSocksHost.ifBlank { DEFAULT_SOCKS_HOST })}")
@@ -318,6 +417,8 @@ object MasterDnsConfigRules {
             appendLine("UPLOAD_COMPRESSION_TYPE = ${config.uploadCompression.code}")
             appendLine("DOWNLOAD_COMPRESSION_TYPE = ${config.downloadCompression.code}")
             appendLine("RESOLVER_BALANCING_STRATEGY = ${config.resolverBalancingStrategy.code}")
+            appendLine("PACKET_DUPLICATION_COUNT = $packetDup")
+            appendLine("SETUP_PACKET_DUPLICATION_COUNT = $setupDup")
             appendLine("LOG_LEVEL = ${tomlString(config.logLevel.tomlValue)}")
         }
     }
@@ -330,7 +431,7 @@ object MasterDnsConfigRules {
     fun buildCliPreview(configPath: String, resolversPath: String): String =
         "masterdnsvpn-client -config $configPath -resolvers $resolversPath"
 
-    /** Strips secrets so encryption keys and passwords never appear in logs or copied diagnostics. */
+    /** Strips secrets so encryption keys and passwords never appear in logs or telemetry output. */
     fun redactSecrets(line: String, encryptionKey: String, socksPassword: String): String {
         var sanitized = line
         if (encryptionKey.length >= 3) {
@@ -346,7 +447,10 @@ object MasterDnsConfigRules {
         return sanitized
     }
 
-    /** Maps MasterDnsVPN runtime log lines to structured [TunnelErrorCode] values. */
+    /**
+     * Fallback classifier for non-JSON plain text runtime lines.
+     * Prefer structured [com.example.slipstream.core.engine.EngineEvent.ErrorEvent] JSON IPC when emitted by the Go engine.
+     */
     fun classifyLogError(line: String): TunnelErrorCode? {
         val lower = line.lowercase()
         return when {
@@ -357,9 +461,12 @@ object MasterDnsConfigRules {
             lower.contains("session timeout") || lower.contains("handshake timeout") ||
                 lower.contains("timed out waiting for session") ->
                 TunnelErrorCode.SESSION_TIMEOUT
+            lower.contains("no healthy resolver") || lower.contains("resolver unavailable") ||
+                lower.contains("all resolvers failed") ->
+                TunnelErrorCode.RESOLVER_UNAVAILABLE
             lower.contains("nxdomain") || lower.contains("servfail") ||
-                lower.contains("no healthy resolver") || lower.contains("dns lookup") ||
-                lower.contains("no resolver") || lower.contains("resolver failed") ->
+                lower.contains("dns lookup") || lower.contains("no resolver") ||
+                lower.contains("resolver failed") ->
                 TunnelErrorCode.DNS_FAILURE
             lower.contains("network is unreachable") || lower.contains("network changed") ->
                 TunnelErrorCode.NETWORK_CHANGED

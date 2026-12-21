@@ -197,9 +197,17 @@ fun TunnelScreen(
                         ) {
                             StatusPill(label = statusLabel, accent = statusAccent)
                             Text(
-                                text = "NET: ${state.activeNetworkLabel}",
+                                text = "NET: ${state.activeNetworkLabel}" + if (state.activeNetworkValidated) " ✓" else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        state.recoveryStatusLabel?.let { recMsg ->
+                            Text(
+                                text = recMsg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberPacing
                             )
                         }
 
@@ -330,6 +338,17 @@ fun TunnelScreen(
                     accent = SignalCyan,
                     modifier = Modifier.weight(1f)
                 )
+                val neg = state.duplicationNegotiation
+                MetricChip(
+                    label = if (neg.wasCapped) "DUP (CAP)" else "DUP",
+                    value = if (neg.wasCapped) {
+                        "${neg.effectiveNormal}/${neg.effectiveSetup}"
+                    } else {
+                        "${config.packetDuplicationCount}/${config.setupPacketDuplicationCount}"
+                    },
+                    accent = if (neg.wasCapped) AmberPacing else SignalCyan,
+                    modifier = Modifier.weight(1f)
+                )
                 MetricChip(
                     label = "CIPHER",
                     value = when (config.encryptionMethod) {
@@ -383,6 +402,57 @@ fun TunnelScreen(
                         value = uptimeText,
                         accent = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // Structured High Speed Telemetry Snapshot
+        item {
+            val snap = state.telemetry
+            TelemetryCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("${config.profileName} Telemetry", style = MaterialTheme.typography.titleMedium)
+                    StatusPill(
+                        label = if (snap.structuredTelemetrySeen) "LIVE IPC" else "NO IPC YET",
+                        accent = if (snap.structuredTelemetrySeen) EmeraldLink else AmberPacing
+                    )
+                }
+                if (snap.structuredTelemetrySeen) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricChip(
+                            label = "AVG / P95",
+                            value = "${snap.avgLatencyMs?.toInt() ?: "—"}/${snap.p95LatencyMs?.toInt() ?: "—"}ms",
+                            accent = SignalCyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricChip(
+                            label = "LOSS",
+                            value = snap.resolverPacketLossRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "—",
+                            accent = if ((snap.resolverPacketLossRatio ?: 0.0) < 0.05) EmeraldLink else AmberPacing,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricChip(
+                            label = "OVERHEAD",
+                            value = String.format(Locale.US, "%.0f%%", snap.estimatedDuplicationOverheadRatio * 100.0),
+                            accent = SignalCyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Text(
+                        text = "Copies ${snap.transmittedCopies} / Orig ${snap.originalPackets} · Retrans ${snap.retransmissions} · Reconnects ${snap.reconnectionCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        text = "Connect with a MasterDnsVPN client emitting NDJSON telemetry frames to populate latency percentiles, loss, packet copies, and overhead. Logs are never scraped.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

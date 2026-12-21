@@ -52,6 +52,7 @@ import com.example.slipstream.ui.AppStateViewModel
 import com.example.slipstream.ui.MainUiState
 import com.example.slipstream.ui.components.CodeBlock
 import com.example.slipstream.ui.components.SectionHeader
+import com.example.slipstream.ui.components.StatusPill
 import com.example.slipstream.ui.components.TelemetryCard
 import com.example.slipstream.ui.theme.AmberPacing
 import com.example.slipstream.ui.theme.BorderSubtle
@@ -130,19 +131,58 @@ private fun MasterDnsConfigTab(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
+            val neg = state.duplicationNegotiation
+            TelemetryCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionHeader(
+                        "Active Profile: ${config.profileName}",
+                        "Single optimized tunnel profile (client-side duplication)",
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatusPill(
+                        label = if (neg.wasCapped) {
+                            "REQ ${neg.requestedNormal}/${neg.requestedSetup} → EFF ${neg.effectiveNormal}/${neg.effectiveSetup}"
+                        } else {
+                            "${config.packetDuplicationCount}/${config.setupPacketDuplicationCount}"
+                        },
+                        accent = if (neg.wasCapped) AmberPacing else SignalCyan
+                    )
+                }
+
+                Text(
+                    text = "PACKET_DUPLICATION_COUNT = ${config.packetDuplicationCount}",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
+                )
+                Text(
+                    text = "SETUP_PACKET_DUPLICATION_COUNT = ${config.setupPacketDuplicationCount}",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
+                )
+
+                if (neg.wasCapped) {
+                    Text(
+                        text = "VPS session limit active: server max ${neg.serverMaxNormal ?: "—"}/${neg.serverMaxSetup ?: "—"}. Effective values are capped automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmberPacing
+                    )
+                }
+
+                Text(
+                    text = "Distinct from server-side PACKET_BLOCK_CONTROL_DUPLICATION. Effective duplication automatically respects limits negotiated with the MasterDnsVPN VPS.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        item {
             TelemetryCard {
                 SectionHeader(
-                    "Tunnel Identity & Domains",
+                    "Tunnel Domains",
                     "Matches DOMAINS in upstream client_config.toml"
-                )
-                OutlinedTextField(
-                    value = config.profileName,
-                    onValueChange = { raw -> viewModel.updateMasterDnsConfig { it.copy(profileName = raw) } },
-                    label = { Text("Profile Name") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("profile_name_input")
                 )
                 config.domains.forEach { domain ->
                     Row(

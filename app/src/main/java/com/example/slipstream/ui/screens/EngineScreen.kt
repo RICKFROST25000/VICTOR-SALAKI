@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.slipstream.core.config.ResolverHealth
 import com.example.slipstream.core.config.ResolverPolicyEngine
+import com.example.slipstream.core.engine.ResolverCompatibility
 import com.example.slipstream.ui.AppStateViewModel
 import com.example.slipstream.ui.LogLevel
 import com.example.slipstream.ui.MainUiState
@@ -48,6 +49,9 @@ import com.example.slipstream.ui.theme.JetBrainsMonoFamily
 import com.example.slipstream.ui.theme.ObsidianBg
 import com.example.slipstream.ui.theme.SignalCyan
 import com.example.slipstream.ui.theme.SignalRose
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -70,6 +74,7 @@ fun EngineScreen(
     var cwndKb by rememberSaveable { mutableFloatStateOf(24f) }
 
     var logFilter by rememberSaveable { mutableStateOf<LogLevel?>(null) }
+    val inspectedStats = state.telemetry
 
     val rttUs = (rttMs * 1000f).toDouble()
     val lossRatio = (lossPercent / 100f).toDouble()
@@ -105,6 +110,127 @@ fun EngineScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item { Spacer(modifier = Modifier.height(4.dp)) }
+
+        // High Speed Telemetry Viewer
+        item {
+            val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.US) }
+            TelemetryCard {
+                SectionHeader(
+                    "High Speed Telemetry",
+                    "Structured runtime metrics for the active High Speed profile"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricChip(
+                        label = "STATUS",
+                        value = inspectedStats.connectionStatus.take(10),
+                        accent = if (inspectedStats.connectionStatus == "CONNECTED") EmeraldLink else SignalCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "DUP REQ/EFF",
+                        value = "${inspectedStats.requestedPacketDuplication}/${inspectedStats.requestedSetupDuplication} → ${inspectedStats.effectivePacketDuplication}/${inspectedStats.effectiveSetupDuplication}",
+                        accent = if (inspectedStats.duplicationWasCapped) AmberPacing else SignalCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricChip(
+                        label = "LAT AVG/P50/P95",
+                        value = "${inspectedStats.avgLatencyMs?.toInt() ?: "—"}/${inspectedStats.p50LatencyMs?.toInt() ?: "—"}/${inspectedStats.p95LatencyMs?.toInt() ?: "—"}ms",
+                        accent = SignalCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricChip(
+                        label = "RESOLVERS",
+                        value = "${inspectedStats.successfulResolverCount}/${inspectedStats.totalResolverCount}",
+                        accent = EmeraldLink,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    text = "Up ${inspectedStats.uploadBps} B/s (${inspectedStats.totalUploadBytes} B) · Down ${inspectedStats.downloadBps} B/s (${inspectedStats.totalDownloadBytes} B)\n" +
+                        "Packets: orig ${inspectedStats.originalPackets}, copies ${inspectedStats.transmittedCopies}, retrans ${inspectedStats.retransmissions}, overhead ${String.format(Locale.US, "%.1f%%", inspectedStats.estimatedDuplicationOverheadRatio * 100.0)}\n" +
+                        "Reconnects: ${inspectedStats.reconnectionCount} · Last OK: ${inspectedStats.lastSuccessfulConnectionMs?.let { timeFmt.format(Date(it)) } ?: "—"} · Last recovery: ${inspectedStats.lastNetworkRecoveryMs?.let { timeFmt.format(Date(it)) } ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Persisted Resolver Diagnostics History
+        item {
+            val records = state.resolverHistory.values.sortedByDescending { it.lastUpdatedMs }
+            TelemetryCard {
+                SectionHeader(
+                    "Resolver Diagnostics History",
+                    "Plain DNS replies (DNS Only) are strictly separated from verified tunnel sessions"
+                )
+                if (records.isEmpty()) {
+                    Text(
+                        text = "No resolver diagnostics recorded yet. Run a live probe in Codec Lab or connect with telemetry-enabled engine.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    records.forEach { rec ->
+                        val pillAccent = when (rec.compatibility) {
+                            ResolverCompatibility.TUNNEL_VERIFIED -> EmeraldLink
+                            ResolverCompatibility.DNS_ONLY -> SignalCyan
+                            ResolverCompatibility.DEGRADED -> AmberPacing
+                            ResolverCompatibility.UNAVAILABLE -> SignalRose
+                            ResolverCompatibility.UNTESTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.small,
+                            color = ObsidianBg,
+                            border = BorderStroke(1.dp, BorderSubtle)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = rec.resolverAddress,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily)
+                                    )
+                                    StatusPill(label = rec.compatibility.label.uppercase(), accent = pillAccent)
+                                }
+                                Text(
+                                    text = "DNS: ${rec.dnsSuccessRate?.let { String.format(Locale.US, "%.0f%%", it * 100.0) } ?: "—"} · " +
+                                        "RTT avg/p95: ${rec.avgRttMs?.toInt() ?: "—"}/${rec.p95RttMs?.toInt() ?: "—"}ms · " +
+                                        "Loss: ${rec.packetLossRatio?.let { String.format(Locale.US, "%.1f%%", it * 100.0) } ?: "—"} · " +
+                                        "MTU U/D: ${rec.uploadMtu ?: "—"}/${rec.downloadMtu ?: "—"}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Adaptive Duplication Adjustment Log
+        if (state.duplicationAdjustments.isNotEmpty()) {
+            item {
+                TelemetryCard {
+                    SectionHeader(
+                        "Adaptive Duplication Events",
+                        "Loss-driven adjustments respecting profile and VPS caps"
+                    )
+                    state.duplicationAdjustments.take(6).forEach { adj ->
+                        Text(
+                            text = "${adj.previousNormal}/${adj.previousSetup} → ${adj.newNormal}/${adj.newSetup} (${if (adj.appliedViaRestart) "restart" else "live"}): ${adj.reason}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
 
         // Resolver Score & Health Policy Calculator
         item {
